@@ -107,6 +107,31 @@ Scans open PRs in `uni-releases` for a candidate constellation and outputs the p
 
 [Full documentation](./.github/actions/uni-find-staging-constellation/README.md)
 
+### ReportPortal
+
+Report a job's pytest runs to ReportPortal as one launch, through a Teleport tunnel. The action installs the plugin, starts the launch and finishes it; the test steps are unchanged. Never fails the job; with nothing configured, tests run as before.
+
+**Location**: `.github/actions/reportportal/`
+
+**Usage**:
+```yaml
+- uses: nscaledev/quality-tooling/.github/actions/reportportal@main
+  with:
+    project: my-project
+    launch: e2e-dev
+    attributes: env:dev
+    api-key: ${{ secrets.REPORTPORTAL_API_KEY }}
+- run: pytest
+- if: always()
+  uses: nscaledev/quality-tooling/.github/actions/reportportal@main
+  with:
+    mode: finish
+    project: my-project
+    api-key: ${{ secrets.REPORTPORTAL_API_KEY }}
+```
+
+[Full documentation](./.github/actions/reportportal/README.md)
+
 ## Adding New Actions
 
 1. Create directory: `.github/actions/{action-name}/`

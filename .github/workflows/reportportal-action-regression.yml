@@ -1,0 +1,179 @@
+name: ReportPortal action regression
+
+# A failed tunnel must never send the ReportPortal key anywhere. Another service listening on the
+# tunnel port and answering the health check must not be treated as ReportPortal.
+
+on:
+  pull_request:
+    paths:
+      - '.github/actions/reportportal/**'
+      - '.github/workflows/reportportal-action-regression.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  failed-tunnel-with-occupied-port:
+    name: failed tunnel with an occupied port
+    runs-on: ubuntu-latest
+    env:
+      TUNNEL_PORT: '18888'
+      REQUEST_LOG: ${{ github.workspace }}/../listener-requests.log
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Listen on the tunnel port the way another service would
+        run: |
+          cat > "$RUNNER_TEMP/listener.py" <<'PY'
+          import os, sys
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          class Handler(BaseHTTPRequestHandler):
+              def _answer(self):
+                  if self.path != "/health":
+                      with open(os.environ["REQUEST_LOG"], "a") as log:
+                          log.write(f"{self.command} {self.path} auth={self.headers.get('Authorization')}\n")
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b"ok")
+              do_GET = do_POST = do_PUT = _answer
+              def log_message(self, *args): pass
+
+          HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+          PY
+          : > "$REQUEST_LOG"
+          nohup python3 "$RUNNER_TEMP/listener.py" "$TUNNEL_PORT" > /dev/null 2>&1 &
+          for _ in $(seq 1 20); do curl -fsS "http://127.0.0.1:${TUNNEL_PORT}/health" > /dev/null 2>&1 && exit 0; sleep 0.5; done
+          echo "::error::The listener did not come up"; exit 1
+
+      - name: Start the action with a Teleport join token that does not exist
+        id: action
+        uses: ./.github/actions/reportportal
+        with:
+          project: regression
+          launch: regression
+          api-key: not-a-real-key
+          install-plugin: 'false'
+          teleport-token: this-join-token-does-not-exist
+          tunnel-port: ${{ env.TUNNEL_PORT }}
+
+      - name: Require that nothing was treated as ReportPortal
+        env:
+          READY: ${{ steps.action.outputs.ready }}
+          ENDPOINT: ${{ steps.action.outputs.endpoint }}
+          LAUNCH_UUID: ${{ steps.action.outputs.launch-uuid }}
+        run: |
+          failed=0
+          [[ "$READY" == "false" ]] || { echo "::error::ready was '$READY', expected false"; failed=1; }
+          [[ -z "$ENDPOINT" ]] || { echo "::error::endpoint was '$ENDPOINT', expected empty"; failed=1; }
+          [[ -z "$LAUNCH_UUID" ]] || { echo "::error::a launch was started: $LAUNCH_UUID"; failed=1; }
+          if [[ -s "$REQUEST_LOG" ]]; then
+            echo "::error::The listener on the tunnel port received a request:"; cat "$REQUEST_LOG"; failed=1
+          fi
+          exit $failed
+
+  install-targets-the-venv:
+    name: install targets the .venv (${{ matrix.installer }}, ${{ matrix.layout }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        installer: [pip, uv]
+        # absolute and relative: the .venv is in the working directory. venv-in-parent: the working directory is a
+        # subdirectory such as tests/e2e and the .venv is at the root, which is where pytest finds it.
+        layout: [absolute, relative, venv-in-parent]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install the plugin
+        env:
+          INSTALLER: ${{ matrix.installer }}
+          LAYOUT: ${{ matrix.layout }}
+        run: |
+          project="$GITHUB_WORKSPACE/.rp-project"
+          mkdir -p "$project"
+          python3 -m venv "$project/.venv"
+          # Without uv on PATH the install has to use the venv's own pip.
+          tools=""
+          if [ "$INSTALLER" = uv ]; then
+            python3 -m venv "$RUNNER_TEMP/tools"
+            "$RUNNER_TEMP/tools/bin/pip" install --quiet uv
+            tools="$RUNNER_TEMP/tools/bin:"
+          fi
+          # A relative directory is resolved from here, the repository root, and the installer then runs inside it.
+          case "$LAYOUT" in
+            absolute) directory="$project" ;;
+            relative) directory=".rp-project" ;;
+            venv-in-parent) mkdir -p "$project/tests/e2e"; directory=".rp-project/tests/e2e" ;;
+          esac
+          env -i PATH="${tools}/usr/bin:/bin" INPUT_PLUGIN_VERSION=5.6.13 INPUT_WORKING_DIRECTORY="$directory" \
+            /usr/bin/python3 -c "import sys; sys.path.insert(0, '.github/actions/reportportal/scripts'); import reportportal; reportportal.install_plugin()"
+
+      - name: Require the plugin in the venv and not in the system Python
+        run: |
+          project="$GITHUB_WORKSPACE/.rp-project"
+          "$project/.venv/bin/python" -c "import pytest_reportportal" || { echo "::error::The plugin is not in the .venv"; exit 1; }
+          if /usr/bin/python3 -c "import pytest_reportportal" 2> /dev/null; then
+            echo "::error::The plugin was installed into the system Python"; exit 1
+          fi
+
+  error-bodies-stay-out-of-warnings:
+    name: error response bodies stay out of warnings
+    runs-on: ubuntu-latest
+    env:
+      MARKER: internal-diagnostic-marker
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Answer every request with a 500 that carries the marker
+        run: |
+          cat > "$RUNNER_TEMP/failing_server.py" <<'PY'
+          import os
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          class Handler(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  self._fail()
+
+              def do_PUT(self):
+                  self._fail()
+
+              def _fail(self):
+                  self.send_response(500)
+                  self.end_headers()
+                  self.wfile.write(os.environ["MARKER"].encode())
+
+              def log_message(self, *args):
+                  pass
+
+          HTTPServer(("127.0.0.1", 18889), Handler).serve_forever()
+          PY
+          nohup python3 "$RUNNER_TEMP/failing_server.py" > /dev/null 2>&1 &
+          for _ in $(seq 1 20); do (echo > /dev/tcp/127.0.0.1/18889) 2> /dev/null && exit 0; sleep 0.5; done
+          echo "::error::The server did not come up"; exit 1
+
+      - name: Run start and finish against it
+        run: |
+          script=.github/actions/reportportal/scripts/reportportal.py
+          export GITHUB_OUTPUT="$RUNNER_TEMP/output" GITHUB_ENV="$RUNNER_TEMP/env"
+          : > "$GITHUB_OUTPUT"; : > "$GITHUB_ENV"
+          # Output goes to files so the warnings do not become annotations on this run.
+          ENDPOINT=http://127.0.0.1:18889 INPUT_PROJECT=p INPUT_LAUNCH=l INPUT_API_KEY=key INPUT_INSTALL_PLUGIN=false \
+            REPOSITORY_NAME=r BRANCH_NAME=b COMMIT_SHA=abc python3 "$script" start > "$RUNNER_TEMP/start.log"
+          RP_LAUNCH_UUID=uuid RP_ENDPOINT=http://127.0.0.1:18889 RP_PROJECT_NAME=p RP_API_KEY=key \
+            python3 "$script" finish > "$RUNNER_TEMP/finish.log"
+
+      - name: Require a useful warning without the marker
+        run: |
+          failed=0
+          grep -q "::warning title=ReportPortal launch not started::HTTP 500" "$RUNNER_TEMP/start.log" || { echo "::error::start did not warn with the HTTP status"; failed=1; }
+          grep -q "::warning title=ReportPortal launch not finished::HTTP 500" "$RUNNER_TEMP/finish.log" || { echo "::error::finish did not warn with the HTTP status"; failed=1; }
+          if grep -q "$MARKER" "$RUNNER_TEMP/start.log" "$RUNNER_TEMP/finish.log"; then
+            echo "::error::A response body reached a warning"; failed=1
+          fi
+          exit $failed
