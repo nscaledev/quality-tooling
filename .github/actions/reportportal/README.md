@@ -1,0 +1,102 @@
+# ReportPortal
+
+Reports a job's pytest runs to the team's ReportPortal as one launch. ReportPortal is private, so the job joins Teleport with its GitHub identity and opens a local tunnel to the app. The action then installs `pytest-reportportal`, starts a launch, and points every later pytest run in the job at it through `PYTEST_ADDOPTS`. A final call finishes the launch; ReportPortal derives its status from the results.
+
+The action never fails the job. If it is switched off, misconfigured, or ReportPortal does not answer, it prints a warning and the tests run exactly as before.
+
+## Usage (pytest)
+
+```yaml
+permissions:
+  id-token: write   # lets the job join Teleport
+
+steps:
+  - uses: nscaledev/quality-tooling/.github/actions/reportportal@main
+    with:
+      project: my-project
+      launch: e2e-dev
+      attributes: env:dev version:1.2.3
+      api-key: ${{ secrets.REPORTPORTAL_API_KEY }}
+
+  - run: uv run pytest -m e2e      # unchanged
+  - run: uv run pytest -m other    # reports to the same launch
+
+  - if: always()
+    uses: nscaledev/quality-tooling/.github/actions/reportportal@main
+    with:
+      mode: finish
+      project: my-project
+      api-key: ${{ secrets.REPORTPORTAL_API_KEY }}
+```
+
+The start step exports `PYTEST_ADDOPTS` (appended to any existing value), `RP_API_KEY` and the launch details to every later step, so the test steps need no `env`. Run it after the environment is created (for example after `uv sync`): the plugin is installed into the `.venv` found from `working-directory`, and `uv run` keeps it. With `pytest-xdist` the run is still one launch.
+
+Every pytest step after the start step inherits these options, so each needs the plugin. A step that uses a different Python environment must install the plugin there itself, or run before the start step. Without the plugin pytest rejects `--reportportal` and fails. The start step exports the requirement it installed as `RP_PLUGIN_SPEC` (empty when `install-plugin` is `false`), so such a step can install the same version and fall back to running without the reporting options if that fails.
+
+Leave `launch` empty to only open the tunnel, for example for a Go or Playwright upload step of your own.
+
+## Inputs
+
+| Input | Required | Default | Description |
+|---|---|---|---|
+| `enabled` | no | `true` | Anything other than `true` switches reporting off without removing the step. Without an API key the action does nothing anyway. |
+| `mode` | no | `start` | `start` opens the tunnel and starts the launch. `finish` ends it; call it last with `if: always()`. |
+| `project` | yes | | ReportPortal project, one per domain. |
+| `launch` | no | | Launch name, for example `e2e-dev`. Empty opens the tunnel only. |
+| `attributes` | no | | Extra launch attributes, space-separated `key:value`. Values cannot contain spaces. |
+| `description` | no | | Launch description. |
+| `api-key` | yes | | API key of the CI user. Exported to later steps as `RP_API_KEY`. |
+| `install-plugin` | no | `true` | Install `pytest-reportportal` into the test environment. Set `false` if the repository already depends on it. |
+| `plugin-version` | no | `5.6.13` | Version of `pytest-reportportal` to install. |
+| `working-directory` | no | `.` | Directory whose Python environment gets the plugin. |
+| `teleport-token` | no | `github-qa-tools` | Teleport GitHub join token that allows this repository to reach the app. The name is not a secret. |
+| `teleport-proxy` | no | `nscale.teleport.sh:443` | Teleport proxy. |
+| `teleport-app` | no | `qa-stg-europe-west2-reportportal` | Teleport application name. |
+| `tunnel-port` | no | `18888` | Local port for the tunnel. |
+| `health-path` | no | `/health` | Path that answers 200 when the app is reachable. |
+| `diag-port` | no | `57264` | Diagnostics port of the tunnel process. Differs from the Grafana tunnel's 57263 so both can run in one job. |
+
+## Outputs
+
+| Output | Description |
+|---|---|
+| `ready` | `true` when the launch started and later pytest runs report to it. With no `launch`, `true` means the tunnel answered. |
+| `launch-uuid` | UUID of the started launch, empty unless reporting is on. |
+| `endpoint` | Local endpoint, empty unless the tunnel answered. |
+| `pytest-args` | The options appended to `PYTEST_ADDOPTS`, for logging. The API key is not in it. |
+
+## Conventions
+
+- **Project:** one per domain or team (for example `my-project`), not one for the whole company. Retention, auto-analysis and access are per project.
+- **Launch name:** one stable name per pipeline, for example `e2e-dev`. ReportPortal builds history and trends from launches with the same name. Put anything that changes per run (version, suite, branch) in the attributes.
+- **Attributes:** `repo`, `branch` and `sha` are always added. Add `env` and `version` yourself so dashboards can filter on them.
+- **Credentials:** every team has its own project, its own CI user and its own API key; never reuse another team's. Once reporting starts, every later step in the job inherits the key, and the CI user's project memberships decide what it can reach, so a key shared across teams would give every repository using it write access to all of their projects. Name the user `ci-<project-name>` (for example `ci-my-project`), add it as a Member of its own team's project only, and keep its key as a secret limited to that team's repositories.
+
+## Onboarding a team
+
+Each team sets up its own project, CI user and key, and any SDET with access to the QA 1Password vault can do it. Do not reuse another team's.
+
+1. Open ReportPortal through the Teleport app `qa-stg-europe-west2-reportportal`, log in with the `superadmin` credentials from the QA 1Password vault, and create the team's project (one per domain or team).
+2. Create a CI user for the team, named `ci-<project-name>`, and add it to that project as a Member. Add it to no other project.
+3. Log in as that user, create an API key in its profile, and store it as a secret named `REPORTPORTAL_API_KEY` that only the team's repositories can read. The key is shown once.
+4. Add the team's repositories to the `github-qa-tools` bot in `teleport-cloud-iac` (`bots/bot_definitions.tf`) and open a PR.
+5. In each repository, add `id-token: write` and the start and finish steps above. Reporting starts once the secret exists, and stops if you remove it.
+6. Run once and check that the launch appears in the team's project.
+
+## Limits
+
+- Needs Python 3.9 or newer on the runner (the script uses only the standard library). GitHub-hosted runners have it.
+- Needs Teleport 18.6.4 or newer for the tunnel (the cluster runs 18.11). The tunnel sets no `TELEPORT_*` environment variables, so it does not interfere with other Teleport steps in the job.
+- Pull requests from forks and Dependabot runs get no GitHub identity token, so they cannot join Teleport. They run without reporting.
+- Only pytest is supported so far. Go and Playwright results need an upload step of their own; use the action with no `launch` for the tunnel.
+- The plugin is installed into `.venv/bin/python` (Linux and macOS layout), using uv or the venv's own pip. A venv created by uv has no pip, so without uv the install fails and the action reports nothing.
+- The plugin is installed unpinned by the repository's lockfile. Set `install-plugin: false` and depend on it in your own lock if you need that.
+- If the job is killed before the finish step runs, the launch stays in progress until ReportPortal closes it.
+- `RP_API_KEY` is exported to every later step in the job. It only grants write access to the projects the CI user belongs to.
+
+## Troubleshooting
+
+- `ReportPortal reporting off` warning: a required input is empty or the port is invalid. The message names the input.
+- `ReportPortal unreachable` warning: the tunnel did not come up. Check that the join token allows this repository and that the job has `id-token: write`.
+- `ReportPortal launch not started` warning: the API answered with an error, usually because the CI user is not a Member of the project or the project name is wrong.
+- Launch started but no tests in it: check that a pytest step ran after the start step and that it was not given its own `PYTEST_ADDOPTS`.

@@ -1,0 +1,163 @@
+name: 'ReportPortal'
+description: 'Open a Teleport tunnel to ReportPortal, start a launch and attach every later pytest run in the job to it, then finish it. Never fails the job.'
+author: 'Nscale'
+
+branding:
+  icon: 'activity'
+  color: 'blue'
+
+inputs:
+  enabled:
+    description: 'Set to "true" to report to ReportPortal. Anything else makes the action do nothing, so a repo can gate it on a variable.'
+    required: false
+    default: 'true'
+  mode:
+    description: '"start" opens the tunnel and starts the launch. "finish" ends it; call it last with if: always().'
+    required: false
+    default: 'start'
+  project:
+    description: 'ReportPortal project, one per domain (for example my-project).'
+    required: true
+  launch:
+    description: 'Launch name, for example e2e-dev. Leave empty to only open the tunnel, with no launch and no pytest setup.'
+    required: false
+    default: ''
+  attributes:
+    description: 'Extra launch attributes as space-separated key:value pairs, for example "env:dev version:1.2.3". Values cannot contain spaces. repo, branch and sha are always added.'
+    required: false
+    default: ''
+  description:
+    description: 'Optional launch description.'
+    required: false
+    default: ''
+  api-key:
+    description: 'ReportPortal API key of the CI user. Exported to later steps as RP_API_KEY.'
+    required: true
+  teleport-token:
+    description: 'Teleport GitHub join token that allows this repository to reach the ReportPortal app. The name is not a secret.'
+    required: false
+    default: 'github-qa-tools'
+  teleport-proxy:
+    description: 'Teleport proxy.'
+    required: false
+    default: 'nscale.teleport.sh:443'
+  teleport-app:
+    description: 'Teleport application name of ReportPortal.'
+    required: false
+    default: 'qa-stg-europe-west2-reportportal'
+  tunnel-port:
+    description: 'Local port for the tunnel.'
+    required: false
+    default: '18888'
+  health-path:
+    description: 'Path that answers 200 when the app is reachable through the tunnel.'
+    required: false
+    default: '/health'
+  install-plugin:
+    description: 'Install pytest-reportportal into the test environment. Set to "false" if the repository already depends on it.'
+    required: false
+    default: 'true'
+  plugin-version:
+    description: 'Version of pytest-reportportal to install.'
+    required: false
+    default: '5.6.13'
+  working-directory:
+    description: 'Directory whose Python environment gets the plugin (the one containing .venv).'
+    required: false
+    default: '.'
+  diag-port:
+    description: 'Diagnostics port of the tunnel process. The default differs from the Grafana tunnel (57263) so both can run in one job.'
+    required: false
+    default: '57264'
+
+outputs:
+  ready:
+    description: '"true" when the launch was started and later pytest runs report to it, otherwise "false". With no launch set, "true" means the tunnel answered.'
+    value: ${{ inputs.launch != '' && (steps.launch.outputs.ready || 'false') || steps.wait.outputs.ready || 'false' }}
+  endpoint:
+    description: 'Local ReportPortal endpoint, empty unless the tunnel answered.'
+    value: ${{ steps.wait.outputs.endpoint }}
+  launch-uuid:
+    description: 'UUID of the launch that was started, empty unless reporting is on.'
+    value: ${{ steps.launch.outputs.launch-uuid }}
+  pytest-args:
+    description: 'The options appended to PYTEST_ADDOPTS, for logging. The API key is not in it.'
+    value: ${{ steps.launch.outputs.pytest-args }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Prepare ReportPortal reporting
+      id: prepare
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_ENABLED: ${{ inputs.enabled }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_TELEPORT_TOKEN: ${{ inputs.teleport-token }}
+        INPUT_TUNNEL_PORT: ${{ inputs.tunnel-port }}
+        INPUT_HEALTH_PATH: ${{ inputs.health-path }}
+      run: python3 "$ACTION_PATH/scripts/reportportal.py" prepare
+
+    - name: Install Teleport clients for the ReportPortal tunnel
+      id: teleport-setup
+      if: ${{ inputs.mode == 'start' && steps.prepare.outputs.active == 'true' }}
+      continue-on-error: true
+      uses: teleport-actions/setup@a820ebbf1bc1a496efca348ad21042d6e8df73a6
+      with:
+        version: auto
+        proxy: ${{ inputs.teleport-proxy }}
+
+    - name: Open ReportPortal app tunnel
+      id: tunnel
+      if: ${{ inputs.mode == 'start' && steps.prepare.outputs.active == 'true' && steps.teleport-setup.outcome != 'failure' }}
+      continue-on-error: true
+      uses: teleport-actions/application-tunnel@bb7a8fbfb67b85d26013554f10d71dd032c1c764
+      with:
+        proxy: ${{ inputs.teleport-proxy }}
+        token: ${{ inputs.teleport-token }}
+        app: ${{ inputs.teleport-app }}
+        listen: tcp://127.0.0.1:${{ inputs.tunnel-port }}
+        timeout-ms: '60000'
+        diag-port: ${{ inputs.diag-port }}
+        # Keep TELEPORT_IDENTITY_FILE and friends untouched for other Teleport steps in the same job.
+        disable-env-vars: 'true'
+
+    - name: Wait for ReportPortal through the tunnel
+      id: wait
+      # Only probe the port once our own tunnel is up, so another listener on it never receives the key.
+      if: ${{ inputs.mode == 'start' && steps.teleport-setup.outcome == 'success' && steps.tunnel.outcome == 'success' }}
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_TUNNEL_PORT: ${{ inputs.tunnel-port }}
+        INPUT_HEALTH_PATH: ${{ inputs.health-path }}
+      run: python3 "$ACTION_PATH/scripts/reportportal.py" wait
+
+    - name: Start the ReportPortal launch
+      id: launch
+      if: ${{ inputs.mode == 'start' && inputs.launch != '' && steps.wait.outputs.ready == 'true' }}
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ENDPOINT: ${{ steps.wait.outputs.endpoint }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_LAUNCH: ${{ inputs.launch }}
+        INPUT_ATTRIBUTES: ${{ inputs.attributes }}
+        INPUT_DESCRIPTION: ${{ inputs.description }}
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_INSTALL_PLUGIN: ${{ inputs.install-plugin }}
+        INPUT_PLUGIN_VERSION: ${{ inputs.plugin-version }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        REPOSITORY_NAME: ${{ github.event.repository.name }}
+        BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+        COMMIT_SHA: ${{ github.sha }}
+      run: python3 "$ACTION_PATH/scripts/reportportal.py" start
+
+    - name: Finish the ReportPortal launch
+      if: ${{ inputs.mode == 'finish' && steps.prepare.outputs.active == 'true' }}
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python3 "$ACTION_PATH/scripts/reportportal.py" finish
