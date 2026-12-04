@@ -22,11 +22,13 @@ steps:
   - run: uv run pytest -m other    # reports to the same launch
 
   - if: always()
+    id: reportportal-finish
     uses: nscaledev/quality-tooling/.github/actions/reportportal@main
     with:
       mode: finish
       project: my-project
       api-key: ${{ secrets.REPORTPORTAL_API_KEY }}
+      junit-paths: reports/*.xml   # optional: check that every test reached the launch
 ```
 
 The start step exports `PYTEST_ADDOPTS` (appended to any existing value), `RP_API_KEY` and the launch details to every later step, so the test steps need no `env`. Run it after the environment is created (for example after `uv sync`): the plugin is installed into the `.venv` found from `working-directory`, and `uv run` keeps it. With `pytest-xdist` the run is still one launch.
@@ -55,6 +57,8 @@ Leave `launch` empty to only open the tunnel, for example for a Go or Playwright
 | `tunnel-port` | no | `18888` | Local port for the tunnel. |
 | `health-path` | no | `/health` | Path that answers 200 when the app is reachable. |
 | `diag-port` | no | `57264` | Diagnostics port of the tunnel process. Differs from the Grafana tunnel's 57263 so both can run in one job. |
+| `junit-paths` | no | | Space-separated glob patterns of the JUnit files the job wrote, relative to the job's workspace and not to the `working-directory` input. In `finish` mode the action counts their test cases, compares the count with the launch and sets `complete`. Empty skips the check. |
+| `completeness-timeout` | no | `180` | Seconds the finish step waits for the launch to reach the expected count, a finite number of zero or more. It stops as soon as the count is reached, so a complete run pays nothing, and a launch that never reaches it makes the step wait the full timeout. ReportPortal processes results asynchronously, so the total can trail the end of the run. |
 
 ## Outputs
 
@@ -64,6 +68,9 @@ Leave `launch` empty to only open the tunnel, for example for a Go or Playwright
 | `launch-uuid` | UUID of the started launch, empty unless reporting is on. |
 | `endpoint` | Local endpoint, empty unless the tunnel answered. |
 | `pytest-args` | The options appended to `PYTEST_ADDOPTS`, for logging. The API key is not in it. |
+| `complete` | `true` when the launch holds at least as many tests as the JUnit files, `false` when it holds fewer or could not be checked (the launch could not be closed or read, no JUnit test cases were found, or a JUnit file could not be read). Empty only when `junit-paths` is unset, `mode` is not `finish`, or no launch was started. |
+| `reported-items` | Tests the launch held when checked. Empty when it could not be read. |
+| `expected-items` | Test cases counted in the JUnit files. |
 
 ## Conventions
 
@@ -71,6 +78,12 @@ Leave `launch` empty to only open the tunnel, for example for a Go or Playwright
 - **Launch name:** one stable name per pipeline, for example `e2e-dev`. ReportPortal builds history and trends from launches with the same name. Put anything that changes per run (version, suite, branch) in the attributes.
 - **Attributes:** `repo`, `branch` and `sha` are always added. Add `env` and `version` yourself so dashboards can filter on them.
 - **Credentials:** every team has its own project, its own CI user and its own API key; never reuse another team's. Once reporting starts, every later step in the job inherits the key, and the CI user's project memberships decide what it can reach, so a key shared across teams would give every repository using it write access to all of their projects. Name the user `ci-<project-name>` (for example `ci-my-project`), add it as a Member of its own team's project only, and keep its key as a secret limited to that team's repositories.
+
+## Lost results
+
+The pytest plugin never fails a run over reporting. In `reportportal_client` (`reportportal_client/core/rp_requests.py`, `HttpRequest.make`) a failed request is caught, logged as a warning that pytest captures, and dropped. `rp_api_retries` defaults to 0, so each request is tried once. Nothing counts or reports what was dropped, so a lost test leaves no trace in the job log. This comes from reading `pytest-reportportal` 5.6.13 and `reportportal-client`; the [plugin](https://github.com/reportportal/agent-python-pytest) and [client](https://github.com/reportportal/client-Python) READMEs do not describe the failure behaviour.
+
+`junit-paths` closes that gap. The finish step counts the test cases in the JUnit files, reads the launch's test total and sets `complete` to `false` with a warning when the launch holds fewer. Use `complete == 'false'` to alert on it. Skipped tests count on both sides. Test cases with the same class and name in one file count once, because pytest writes an extra test case when a fixture teardown fails and ReportPortal receives one item. The same test in two files counts twice, and a file reached by differently spelled paths counts once. A `junit-paths` that matches no test cases also sets `complete` to `false`, because a job that produced no JUnit output is a lost run.
 
 ## Onboarding a team
 
@@ -92,6 +105,9 @@ Each team sets up its own project, CI user and key, and any SDET with access to 
 - The plugin is installed into `.venv/bin/python` (Linux and macOS layout), using uv or the venv's own pip. A venv created by uv has no pip, so without uv the install fails and the action reports nothing.
 - The plugin is installed unpinned by the repository's lockfile. Set `install-plugin: false` and depend on it in your own lock if you need that.
 - If the job is killed before the finish step runs, the launch stays in progress until ReportPortal closes it.
+- `complete` compares counts, not test names, and passes when the launch holds at least as many tests as expected, so a rerun that adds results can hide a loss. It needs the tunnel at the end of the run: if the launch cannot be reached, `complete` is `false`.
+- Leftover JUnit files from an earlier run in a persistent workspace are counted too and inflate `expected-items`, so clean the report directory before the tests run.
+- A pytest collection error is written to the JUnit file as a test case with an `<error>`, but ReportPortal never receives an item for it, so the check counts it as one missing test. The run has already failed in that case.
 - `RP_API_KEY` is exported to every later step in the job. It only grants write access to the projects the CI user belongs to.
 
 ## Troubleshooting
@@ -99,4 +115,6 @@ Each team sets up its own project, CI user and key, and any SDET with access to 
 - `ReportPortal reporting off` warning: a required input is empty or the port is invalid. The message names the input.
 - `ReportPortal unreachable` warning: the tunnel did not come up. Check that the join token allows this repository and that the job has `id-token: write`.
 - `ReportPortal launch not started` warning: the API answered with an error, usually because the CI user is not a Member of the project or the project name is wrong.
+- `ReportPortal completeness not checked` warning, and `complete` is `false`: no JUnit test cases were found, a file could not be read or parsed, or `completeness-timeout` is not a finite number of seconds. The warning says which. `junit-paths` is relative to the job's workspace, so a wrong path or a different `working-directory` shows up here with `expected-items` of 0.
+- `ReportPortal results incomplete` warning, and `complete` is `false`: the launch holds fewer tests than the JUnit files. Look for a pytest step that ran without the plugin or before the start step, or a tunnel that dropped during the run. The warning gives both counts.
 - Launch started but no tests in it: check that a pytest step ran after the start step and that it was not given its own `PYTEST_ADDOPTS`.

@@ -177,3 +177,25 @@ jobs:
             echo "::error::A response body reached a warning"; failed=1
           fi
           exit $failed
+
+  unit-tests:
+    name: unit tests (python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      # Let each version report on its own: one failing leg must not cancel the other.
+      fail-fast: false
+      matrix:
+        # The README promises Python 3.9 or newer, so test both ends. uv fetches the interpreter, because
+        # actions/setup-python has no 3.9 build for the newest runner images.
+        python: ['3.9', '3.13']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Run the unit tests
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: uv run --no-project --python "$PYTHON" --with pytest --with pyyaml pytest .github/actions/reportportal/tests -v

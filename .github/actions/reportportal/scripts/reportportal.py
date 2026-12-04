@@ -9,7 +9,9 @@ the action treats as reporting being off, so a ReportPortal problem never fails 
 from __future__ import annotations
 
 import argparse
+import glob
 import json
+import math
 import os
 import secrets
 import shlex
@@ -19,14 +21,17 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 HEALTH_ATTEMPTS = 15
 HEALTH_INTERVAL_SECONDS = 2
 REQUEST_TIMEOUT_SECONDS = 30
+COMPLETENESS_POLL_SECONDS = 2
+DEFAULT_COMPLETENESS_TIMEOUT_SECONDS = 180
 
 # URLError and HTTPError are OSErrors; ValueError covers a response body that is not JSON.
 REQUEST_ERRORS = (OSError, ValueError)
@@ -93,22 +98,24 @@ def tunnel_answers(port: str, health_path: str, timeout: float) -> bool:
         return False
 
 
-def request_json(method: str, url: str, api_key: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def request_json(method: str, url: str, api_key: str, body: Mapping[str, Any] | None) -> dict[str, Any]:
     """Send a JSON request to ReportPortal and return the decoded response.
 
     Raises:
         OSError: The request failed or ReportPortal answered with an error status.
-        ValueError: The response body was not JSON.
+        ValueError: The response body was not a JSON object.
     """
     # Every URL is built from the fixed local tunnel endpoint, so the scheme is always http.
     request = urllib.request.Request(  # noqa: S310
         url,
-        data=json.dumps(body).encode(),
+        data=None if body is None else json.dumps(body).encode(),
         method=method,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:  # noqa: S310
-        result: dict[str, Any] = json.load(response)
+        result = json.load(response)
+    if not isinstance(result, dict):
+        raise ValueError("The response was not a JSON object")  # noqa: TRY004 - ValueError is what REQUEST_ERRORS treats as a bad body
     return result
 
 
@@ -308,8 +315,150 @@ def start() -> None:
     set_outputs({"ready": "true", "launch-uuid": launch_uuid, "pytest-args": args})
 
 
+class LaunchReading(NamedTuple):
+    """What ReportPortal said about the number of tests in a launch."""
+
+    total: int | None  # None when the launch could not be read
+    problem: str  # why it could not be read, empty when it was
+
+
+def expected_items(patterns: str) -> int:
+    """Count the test executions in the JUnit files matching the space-separated glob patterns.
+
+    A file matched by several patterns, or by differently spelled paths to it, is counted once. Within a
+    file, test cases with the same class and name are one execution: pytest writes a separate test case for
+    a failing setup or teardown, next to the one for the test itself, and ReportPortal receives one item.
+    The same name in two files is two executions.
+
+    Args:
+        patterns: Space-separated glob patterns, relative to the working directory or absolute.
+
+    Returns:
+        The number of executions, skipped ones included.
+
+    Raises:
+        xml.etree.ElementTree.ParseError: A matched file is not valid XML.
+        OSError: A matched path cannot be read, for example a directory.
+    """
+    paths = {os.path.realpath(path) for pattern in shlex.split(patterns) for path in glob.glob(pattern, recursive=True)}
+    total = 0
+    for path in paths:
+        cases = ET.parse(path).getroot().iter("testcase")  # noqa: S314 - the job's own test results
+        total += len({(case.get("classname"), case.get("name")) for case in cases})
+    return total
+
+
+def read_launch_total(url: str, api_key: str) -> LaunchReading:
+    """Read how many tests ReportPortal holds for a launch.
+
+    A launch answers 404 for a moment after it starts and reports no total until it has items. The
+    first is a failed read, the second counts as zero tests.
+
+    Args:
+        url: The launch-by-uuid endpoint.
+        api_key: The API key to authenticate with.
+
+    Returns:
+        The total, or the reason it could not be read.
+    """
+    try:
+        executions = (request_json("GET", url, api_key, None).get("statistics") or {}).get("executions") or {}
+        return LaunchReading(int(executions.get("total") or 0), "")
+    except REQUEST_ERRORS as error:
+        return LaunchReading(None, describe(error))
+
+
+def wait_for_items(url: str, api_key: str, expected: int, timeout: float) -> LaunchReading:
+    """Poll a launch until it holds the expected number of tests or the timeout passes.
+
+    ReportPortal processes results asynchronously, so the total can trail the end of the run.
+
+    Args:
+        url: The launch-by-uuid endpoint.
+        api_key: The API key to authenticate with.
+        expected: The number of tests the launch should hold.
+        timeout: Seconds to keep polling.
+
+    Returns:
+        The last reading, which is short of the expected count if the timeout passed first.
+    """
+    deadline = time.monotonic() + timeout
+    reading = read_launch_total(url, api_key)
+    while (reading.total is None or reading.total < expected) and time.monotonic() < deadline:
+        time.sleep(COMPLETENESS_POLL_SECONDS)
+        reading = read_launch_total(url, api_key)
+    return reading
+
+
+def completeness_timeout(value: str) -> float:
+    """Parse the completeness-timeout input.
+
+    Args:
+        value: The input as given, empty for the default.
+
+    Returns:
+        The timeout in seconds.
+
+    Raises:
+        ValueError: The value is not a finite, non-negative number of seconds.
+    """
+    if not value:
+        return float(DEFAULT_COMPLETENESS_TIMEOUT_SECONDS)
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = -1.0
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(f"completeness-timeout must be a finite number of seconds, not '{value}'")
+    return seconds
+
+
+def check_completeness(patterns: str) -> None:
+    """Compare the tests the job ran with the tests that reached the launch and record the result.
+
+    Reports the launch as incomplete when the comparison cannot be made: no JUnit test cases were found,
+    a JUnit file cannot be read or parsed, or the timeout input is invalid.
+
+    Args:
+        patterns: Space-separated glob patterns of the job's JUnit files.
+    """
+    env = os.environ
+    try:
+        timeout = completeness_timeout(env.get("INPUT_COMPLETENESS_TIMEOUT", ""))
+        expected = expected_items(patterns)
+    except ValueError as error:
+        warn("ReportPortal completeness not checked", str(error))
+        set_outputs({"complete": "false"})
+        return
+    except (ET.ParseError, OSError) as error:
+        warn("ReportPortal completeness not checked", f"A JUnit file matching '{patterns}' could not be read or parsed: {error}")
+        set_outputs({"complete": "false"})
+        return
+    if not expected:
+        # The caller asked for a check, so a job that produced no test cases is a lost run, not nothing to compare.
+        warn("ReportPortal completeness not checked", f"No test cases found in the JUnit files matching '{patterns}'.")
+        set_outputs({"complete": "false", "expected-items": "0"})
+        return
+    url = f"{env['RP_ENDPOINT']}/api/v1/{env['RP_PROJECT_NAME']}/launch/uuid/{env['RP_LAUNCH_UUID']}"
+    reading = wait_for_items(url, env["RP_API_KEY"], expected, timeout)
+    complete = reading.total is not None and reading.total >= expected
+    if not complete:
+        found = f"could not be read ({reading.problem})" if reading.total is None else f"holds {reading.total}"
+        warn(
+            "ReportPortal results incomplete",
+            f"The job ran {expected} tests and the launch {found}. Some results did not reach ReportPortal.",
+        )
+    set_outputs(
+        {
+            "complete": str(complete).lower(),
+            "reported-items": "" if reading.total is None else str(reading.total),
+            "expected-items": str(expected),
+        }
+    )
+
+
 def finish() -> None:
-    """Finish the launch that start created.
+    """Finish the launch that start created and, when asked, check that every test reached it.
 
     ReportPortal derives the launch status from the test results. Does nothing when no launch was started.
     """
@@ -317,11 +466,17 @@ def finish() -> None:
     launch_uuid = env.get("RP_LAUNCH_UUID")
     if not launch_uuid:
         return  # reporting was off, so there is nothing to finish
+    patterns = env.get("INPUT_JUNIT_PATHS", "")
     url = f"{env['RP_ENDPOINT']}/api/v2/{env['RP_PROJECT_NAME']}/launch/{launch_uuid}/finish"
     try:
         request_json("PUT", url, env["RP_API_KEY"], {"endTime": now_iso()})
     except REQUEST_ERRORS as error:
         warn("ReportPortal launch not finished", f"{describe(error)}. The launch stays in progress until ReportPortal closes it.")
+        if patterns:
+            set_outputs({"complete": "false"})  # the launch could not be reached, so nothing is verified
+        return
+    if patterns:
+        check_completeness(patterns)
 
 
 STEPS: dict[str, Callable[[], None]] = {"prepare": prepare, "wait": wait, "start": start, "finish": finish}
@@ -335,7 +490,10 @@ def main() -> int:
     try:
         STEPS[name]()
     except Exception as error:  # noqa: BLE001 - reporting must never fail the job, so every failure ends in a warning
-        warn(f"ReportPortal {name} failed", f"{type(error).__name__}: {error}. Tests run without reporting.")
+        consequence = "The launch may stay in progress." if name == "finish" else "Tests run without reporting."
+        warn(f"ReportPortal {name} failed", f"{type(error).__name__}: {error}. {consequence}")
+        if name == "finish" and os.environ.get("INPUT_JUNIT_PATHS"):
+            set_outputs({"complete": "false"})  # an empty output would read as "nothing went wrong"
     return 0
 
 

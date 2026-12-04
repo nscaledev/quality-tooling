@@ -69,6 +69,14 @@ inputs:
     description: 'Diagnostics port of the tunnel process. The default differs from the Grafana tunnel (57263) so both can run in one job.'
     required: false
     default: '57264'
+  junit-paths:
+    description: 'Space-separated glob patterns of the JUnit files the job wrote, relative to the workspace of the job, not to the working-directory input. When set, the finish step compares their test count with the launch and sets the complete output.'
+    required: false
+    default: ''
+  completeness-timeout:
+    description: 'Seconds the finish step waits for the launch to reach the expected test count before reporting it incomplete.'
+    required: false
+    default: '180'
 
 outputs:
   ready:
@@ -83,6 +91,15 @@ outputs:
   pytest-args:
     description: 'The options appended to PYTEST_ADDOPTS, for logging. The API key is not in it.'
     value: ${{ steps.launch.outputs.pytest-args }}
+  complete:
+    description: '"true" when the launch holds at least as many tests as the JUnit files, "false" when it holds fewer or could not be checked, including when no JUnit test cases were found. Empty unless mode is finish, junit-paths is set and a launch was started.'
+    value: ${{ steps.finish.outputs.complete }}
+  reported-items:
+    description: 'Tests the launch held when checked, empty when it could not be read.'
+    value: ${{ steps.finish.outputs.reported-items }}
+  expected-items:
+    description: 'Tests counted in the JUnit files.'
+    value: ${{ steps.finish.outputs.expected-items }}
 
 runs:
   using: 'composite'
@@ -156,8 +173,11 @@ runs:
       run: python3 "$ACTION_PATH/scripts/reportportal.py" start
 
     - name: Finish the ReportPortal launch
+      id: finish
       if: ${{ inputs.mode == 'finish' && steps.prepare.outputs.active == 'true' }}
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        INPUT_JUNIT_PATHS: ${{ inputs.junit-paths }}
+        INPUT_COMPLETENESS_TIMEOUT: ${{ inputs.completeness-timeout }}
       run: python3 "$ACTION_PATH/scripts/reportportal.py" finish
