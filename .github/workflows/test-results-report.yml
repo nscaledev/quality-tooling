@@ -12,6 +12,9 @@ on:
       - '.github/actions/test-results-report/**'
       - '.github/workflows/test-results-report.yml'
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Go tests
