@@ -89,7 +89,7 @@ func loadConfig() Config {
 }
 
 func configFromEnv(env map[string]string) Config {
-	slackWebhookURL := env["INPUT_SLACK_WEBHOOK_URL"]
+	slackWebhookURL := strings.TrimSpace(env["INPUT_SLACK_WEBHOOK_URL"])
 
 	sendSlack := false
 	switch strings.ToLower(firstNonEmpty(env["INPUT_SEND_SLACK"], "auto")) {

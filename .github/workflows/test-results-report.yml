@@ -12,6 +12,9 @@ on:
       - '.github/actions/test-results-report/**'
       - '.github/workflows/test-results-report.yml'
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Go tests
@@ -32,3 +35,71 @@ jobs:
 
       - name: Run tests
         run: go test -count=1 -v -ginkgo.v ./...
+
+  secret-line-endings:
+    # Secrets saved from a file end with a newline. The action must accept that,
+    # send the value without it, and still reject a newline inside a secret.
+    name: secrets that end with a newline
+    runs-on: ubuntu-latest
+    env:
+      LISTENER_PORT: '18889'
+      REQUEST_LOG: ${{ github.workspace }}/../slack-requests.log
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Listen where Slack would
+        run: |
+          cat > "$RUNNER_TEMP/listener.py" <<'PY'
+          import os, sys
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.end_headers()
+              def do_POST(self):
+                  with open(os.environ["REQUEST_LOG"], "a") as log:
+                      log.write(f"POST {self.path}\n")
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b"ok")
+              def log_message(self, *args): pass
+
+          HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+          PY
+          : > "$REQUEST_LOG"
+          nohup python3 "$RUNNER_TEMP/listener.py" "$LISTENER_PORT" > /dev/null 2>&1 &
+          for _ in $(seq 1 20); do curl -fsS "http://127.0.0.1:${LISTENER_PORT}/" > /dev/null 2>&1 && exit 0; sleep 0.5; done
+          echo "::error::The listener did not come up"; exit 1
+
+      - name: Report with secrets that end with a newline
+        uses: ./.github/actions/test-results-report
+        with:
+          test-results-path: .github/actions/test-results-report/testdata/current-junit.xml
+          publish-test-history: 'false'
+          send-slack: 'true'
+          fail-on-slack-error: 'true'
+          slack-webhook-url: |
+            http://127.0.0.1:18889/services/regression
+          claude-token: |
+            not-a-real-token
+
+      - name: Check the report reached Slack without the newline
+        run: grep -qx 'POST /services/regression' "$REQUEST_LOG" || { cat "$REQUEST_LOG"; exit 1; }
+
+      - name: Report with a newline inside a secret
+        id: embedded-newline
+        continue-on-error: true
+        uses: ./.github/actions/test-results-report
+        with:
+          test-results-path: .github/actions/test-results-report/testdata/current-junit.xml
+          publish-test-history: 'false'
+          send-slack: 'false'
+          claude-token: "not-a\nreal-token"
+
+      - name: Check the newline inside a secret was rejected
+        if: ${{ steps.embedded-newline.outcome != 'failure' }}
+        run: |
+          echo "::error::A claude-token with a newline inside it passed the input check"
+          exit 1

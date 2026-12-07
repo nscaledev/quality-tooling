@@ -932,6 +932,27 @@ func TestConfigDefaults(t *testing.T) {
 	}
 }
 
+func TestConfigStripsSecretLineEndings(t *testing.T) {
+	t.Parallel()
+
+	config := configFromEnv(map[string]string{
+		"INPUT_TEST_RESULTS_PATH":       "results.xml",
+		"INPUT_SLACK_WEBHOOK_URL":       "https://hooks.slack.com/services/T/B/x\r\n",
+		"INPUT_CLAUDE_TOKEN":            "claude-token\n",
+		"INPUT_TEST_HISTORY_TOKEN":      "history-token\r",
+	})
+
+	if config.SlackWebhookURL != "https://hooks.slack.com/services/T/B/x" {
+		t.Fatalf("slack webhook URL = %q", config.SlackWebhookURL)
+	}
+	if config.ClaudeToken != "claude-token" {
+		t.Fatalf("claude token = %q", config.ClaudeToken)
+	}
+	if config.TestHistoryToken != "history-token" {
+		t.Fatalf("test history token = %q", config.TestHistoryToken)
+	}
+}
+
 func TestConfigUsesGrafanaReportURLFallback(t *testing.T) {
 	t.Parallel()
 
