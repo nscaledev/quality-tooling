@@ -563,6 +563,9 @@ runs:
         mask_value() {
           local name="$1"
           local value="$2"
+          # Secrets saved from a file often end with one line ending; their consumers strip it.
+          value="${value%$'\n'}"
+          value="${value%$'\r'}"
           if [[ -z "$value" ]]; then
             return 0
           fi
@@ -648,6 +651,9 @@ runs:
         mask_value() {
           local name="$1"
           local value="$2"
+          # Secrets saved from a file often end with one line ending; their consumers strip it.
+          value="${value%$'\n'}"
+          value="${value%$'\r'}"
           if [[ -z "$value" ]]; then
             return 0
           fi
@@ -733,6 +739,9 @@ runs:
         mask_value() {
           local name="$1"
           local value="$2"
+          # Secrets saved from a file often end with one line ending; their consumers strip it.
+          value="${value%$'\n'}"
+          value="${value%$'\r'}"
           if [[ -z "$value" ]]; then
             return 0
           fi
@@ -872,6 +881,9 @@ runs:
         mask_value() {
           local name="$1"
           local value="$2"
+          # Secrets saved from a file often end with one line ending; their consumers strip it.
+          value="${value%$'\n'}"
+          value="${value%$'\r'}"
           if [[ -z "$value" ]]; then
             return 0
           fi
@@ -1100,6 +1112,9 @@ runs:
         mask_value() {
           local name="$1"
           local value="$2"
+          # Secrets saved from a file often end with one line ending; their consumers strip it.
+          value="${value%$'\n'}"
+          value="${value%$'\r'}"
           if [[ -z "$value" ]]; then
             return 0
           fi
@@ -1115,6 +1130,8 @@ runs:
         require_single_line "grafana-org-id" "$INPUT_GRAFANA_ORG_ID"
 
         grafana_token="${INPUT_GRAFANA_SERVICE_ACCOUNT_TOKEN:-${GRAFANA_SERVICE_ACCOUNT_TOKEN:-}}"
+        grafana_token="${grafana_token%$'\n'}"
+        grafana_token="${grafana_token%$'\r'}"
         mask_value "grafana-service-account-token" "$grafana_token"
         if ! command -v mcp-grafana >/dev/null 2>&1; then
           echo "::warning::mcp-grafana is not installed; log enrichment will be skipped by the reporter"
@@ -1373,6 +1390,9 @@ runs:
         mask_value() {
           local name="$1"
           local value="$2"
+          # Secrets saved from a file often end with one line ending; their consumers strip it.
+          value="${value%$'\n'}"
+          value="${value%$'\r'}"
           if [[ -z "$value" ]]; then
             return 0
           fi
