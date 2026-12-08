@@ -76,7 +76,7 @@ Leave `launch` empty to only open the tunnel, for example for a Go or Playwright
 
 - **Project:** one per domain or team (for example `my-project`), not one for the whole company. Retention, auto-analysis and access are per project.
 - **Launch name:** one stable name per pipeline, for example `e2e-dev`. ReportPortal builds history and trends from launches with the same name, and its flaky-test and most-failed tables select launches by name. Put anything that changes per run (release, suite, trigger, branch) in the attributes. A release number in the name would give every release a history of one launch, so no test could show as flaky across releases. ReportPortal numbers launches per name, so `#16` is the sixteenth launch of that name.
-- **Attributes:** `repo`, `branch` and `sha` are always added. Add `env`, `suite` (`All` for the whole suite, or the name of the subset), `trigger` (the GitHub event, such as `schedule` or `repository_dispatch`) and `version` (the release, when the run tests one) yourself, because dashboards filter on them. Put the run URL in `description`.
+- **Attributes:** `repo`, `branch` and `sha` are always added. Add `env`, `suite` (`All` for the whole suite, or the subset's name as a single word such as `smoke`, because attribute values cannot contain spaces), `trigger` (the GitHub event, such as `schedule` or `repository_dispatch`) and `version` (the release, when the run tests one) yourself, because dashboards filter on them. Put the run URL in `description`.
 - **Credentials:** every team has its own project, its own CI user and its own API key; never reuse another team's. Once reporting starts, every later step in the job inherits the key, and the CI user's project memberships decide what it can reach, so a key shared across teams would give every repository using it write access to all of their projects. Name the user `ci-<project-name>` (for example `ci-my-project`), add it as a Member of its own team's project only, and keep its key as a secret limited to that team's repositories.
 
 ## Lost results
@@ -91,7 +91,7 @@ Two things to set up: the people who open the dashboards, and the repositories t
 
 ### People
 
-People reach ReportPortal through the Teleport app `qa-stg-europe-west2-reportportal`. Members of the Google group `teleport-qa-stg-app-reportportal` get it through the `reportportal-qa-stg-ui` Teleport role, which carries no Kubernetes access (see the `teleport-cloud-iac` README). Add a person to the group with a pull request to `gcloud-iac`: the group is defined in `groups/teleport-apps.yaml` and membership comes from `user-mappings/<team>.yaml`. Atlantis plans and applies it, as that repository's README describes. ReportPortal then enforces sign-in and project membership inside the app, so the person also needs access to the team's project there.
+People reach ReportPortal through the Teleport app `qa-stg-europe-west2-reportportal`. Members of the Google group `teleport-qa-stg-app-reportportal` get it through the `reportportal-qa-stg-ui` Teleport role, which carries no Kubernetes access (see the `teleport-cloud-iac` README). Add a person to the group with a pull request to `gcloud-iac`: the group is defined in `groups/teleport-apps.yaml` and membership comes from `user-mappings/<team>.yaml`. Atlantis plans and applies it, as that repository's README describes. ReportPortal then enforces sign-in and project membership inside the app, so the person also needs access to the team's project there: ask an SDET with the `superadmin` login to add them to the project.
 
 ### Repositories
 
@@ -104,11 +104,28 @@ Any SDET with access to the QA 1Password vault can do these steps. Do not reuse 
 5. In each repository, add `id-token: write` and the start and finish steps above, with the attributes from Conventions. Pass `junit-paths` to the finish step so a run that lost results is reported (see Lost results). Reporting starts once the secret exists, and stops if you remove it.
 6. Run once and check that the launch appears in the team's project.
 
-Because the action never fails the job, a reporting problem leaves only a warning on a green run. Add a last step that alerts when the start step's `ready` output is not `true`, or the finish step's `complete` output is not `true`, and gate it on the start step not having been skipped.
+Because the action never fails the job, a reporting problem leaves only a warning on a green run. Add a last step that alerts when the finish step's `complete` output is `false`, or when the start step's `ready` output is not `true` and reporting was meant to happen. `ready` is also `false` on a fork or Dependabot run, where the secret is empty, and when `enabled` is not `true`; `complete` is empty when `junit-paths` is unset or no launch started, so compare it with `'false'` rather than testing it for `true`. Give the start step an `id`, and put a flag for whether the secret is set on the job:
+
+```yaml
+env:
+  REPORTPORTAL_KEY_SET: ${{ secrets.REPORTPORTAL_API_KEY != '' }}
+
+steps:
+  - id: reportportal-start
+    uses: nscaledev/quality-tooling/.github/actions/reportportal@main
+    # ...as in Usage...
+
+  # ...tests, then the finish step with id reportportal-finish...
+
+  - if: always() && (steps.reportportal-finish.outputs.complete == 'false' || (env.REPORTPORTAL_KEY_SET == 'true' && steps.reportportal-start.outputs.ready != 'true'))
+    run: echo "::warning::ReportPortal did not get every result from this run"   # or post to Slack
+```
+
+Remove the alert step too when you set `enabled: false`, since the flag only reflects the secret.
 
 ### Dashboard ideas
 
-Some ideas for dashboards, each built on a filter over the attributes above. A filter is `name contains <launch name>` plus an attribute such as `trigger:repository_dispatch` or `trigger:schedule`.
+Some ideas for dashboards, each built on a filter over the attributes above. A filter is `name equals <launch name>` plus an attribute such as `trigger:repository_dispatch` or `trigger:schedule`.
 
 - **Release health:** a launches table (it shows the `version` attribute), a donut of the latest run, a donut of all runs, a pass/fail trend and a duration chart, on a filter for deploy-triggered runs.
 - **Nightly health:** the same widgets on a filter for scheduled runs.
