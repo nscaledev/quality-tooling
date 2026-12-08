@@ -63,6 +63,12 @@ class Report(unittest.TestCase):
         self.assertIn("**75.0%**", text)
         self.assertIn("unavailable, diff-cover did not run", text)
 
+    def test_unexpected_diff_cover_output_still_reports_the_total(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = report(FIXTURES / "cobertura.xml", diff_file(tmp, {"foo": 1}))
+        self.assertIn("**75.0%**", text)
+        self.assertIn("unavailable, diff-cover did not run", text)
+
     def test_missing_xml_writes_nothing(self):
         self.assertIsNone(report(FIXTURES / "missing.xml"))
 

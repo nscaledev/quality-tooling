@@ -84,7 +84,7 @@ The job-level `if` on `coverage-comment` only saves starting a runner; the actio
 | `measured-path` | report | | Path the coverage measures, such as `src/app`, shown in the report. |
 | `title` | report | `Unit-test coverage` | Heading of the report. |
 | `marker` | both | `<!-- coverage-report -->` | Hidden HTML comment the report starts with. Use the same value in both modes, and a different one for each report on the same pull request. |
-| `artifact-name` | both | `coverage-report` | Artifact that carries the report from one mode to the other. |
+| `artifact-name` | both | `coverage-report` | Artifact that carries the report from one mode to the other. Like `marker`, use a different one for each report in a workflow run; a later upload with the same name replaces the earlier one, so in a test matrix report from one shard only. |
 | `diff-cover-version` | report | `12.0.0` | Exact diff-cover version, installed into its own virtual environment. It needs Python 3.11 or newer on the runner, as on `ubuntu-24.04`. |
 | `github-token` | comment | `github.token` | Token to comment with; needs `pull-requests: write`. The earlier comment is looked up among those by `github-actions[bot]`, so keep the default token. |
 
@@ -99,6 +99,8 @@ The job-level `if` on `coverage-comment` only saves starting a runner; the actio
 - **"Changed-line coverage: unavailable"**: diff-cover did not run. The job log says why: usually the base branch is missing from a shallow checkout (`fetch-depth: 0`), or the runner's Python is older than 3.11.
 - **Every changed line is uncovered, or none is measured**: the file paths in the XML do not match the repository paths. Make the coverage tool write paths relative to the repository root, or the `<sources>` element point at it.
 - **A new comment on every push**: `marker` differs between the two modes, or `github-token` is not the job token.
+- **"The downloaded report does not start with this marker"**: two reports share one `artifact-name`. Give each report its own `marker` and `artifact-name`.
+- **The comment shows an older commit**: no report was written for the latest push, for example because the tests stopped before writing the XML, so the earlier comment stays. Its "For <sha>" line says which commit it describes. A run for an older push that finishes after a newer one leaves the comment alone.
 
 ## Tests
 

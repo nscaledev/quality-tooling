@@ -135,8 +135,19 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
         MARKER: ${{ inputs.marker }}
         PR: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
         dir="$RUNNER_TEMP/coverage-comment"
+        if [ "$(head -n 1 "$dir/coverage-report.md")" != "$MARKER" ]; then
+          echo "::warning::The downloaded report does not start with this marker; give each report its own marker and artifact-name."
+          exit 0
+        fi
+        # A run for an older push that finishes late must not replace the newer report.
+        current="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha)"
+        if [ "$current" != "$HEAD_SHA" ]; then
+          echo "::notice::The pull request has moved on to ${current:0:7}; leaving the comment to that run."
+          exit 0
+        fi
         python3 "$ACTION_PATH/coverage_report.py" cap --limit 60000 "$dir/coverage-report.md" "$dir/body.md"
         ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
           --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith(env.MARKER))) | .id')"

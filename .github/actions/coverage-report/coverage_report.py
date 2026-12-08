@@ -121,7 +121,12 @@ def main(argv=None):
             diff = json.loads(Path(args.diff_json).read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             print(f"::warning::Cannot read diff-cover's output {args.diff_json}: {error}")
-    text = render(args.title, args.marker, args.head_sha, args.run_url, args.measured_path, total_result, diff)
+    render_args = (args.title, args.marker, args.head_sha, args.run_url, args.measured_path, total_result)
+    try:
+        text = render(*render_args, diff)
+    except (KeyError, TypeError, AttributeError) as error:
+        print(f"::warning::diff-cover's output has an unexpected shape ({error!r}); reporting the total only.")
+        text = render(*render_args, None)
     Path(args.output).write_text(text, encoding="utf-8")
     return 0
 
