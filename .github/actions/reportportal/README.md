@@ -59,6 +59,7 @@ Leave `launch` empty to only open the tunnel, for example for a Go or Playwright
 | `diag-port` | no | `57264` | Diagnostics port of the tunnel process. Differs from the Grafana tunnel's 57263 so both can run in one job. |
 | `junit-paths` | no | | Space-separated glob patterns of the JUnit files the job wrote, relative to the job's workspace and not to the `working-directory` input. In `finish` mode the action counts their test cases, compares the count with the launch and sets `complete`. Empty skips the check. |
 | `completeness-timeout` | no | `180` | Seconds the finish step waits for the launch to reach the expected count, a finite number of zero or more. It stops as soon as the count is reached, so a complete run pays nothing, and a launch that never reaches it makes the step wait the full timeout. ReportPortal processes results asynchronously, so the total can trail the end of the run. |
+| `skips-fail-launch` | no | `true` | ReportPortal marks a launch FAILED when any test was skipped, even if none failed. Set to `false` to finish a launch that has passed tests and no failed or interrupted ones as PASSED. Any other launch is left to ReportPortal. The finish step reads the launch's counts, twice if needed so they have settled, just before finishing. |
 
 ## Outputs
 

@@ -27,11 +27,26 @@ SPLIT_FAILURE = (
     '<testcase classname="test_split" name="test_both"><error message="teardown failed"/></testcase></testsuite></testsuites>'
 )
 
+# What a launch answers to each successive read of its test counts by outcome, the last answer repeating.
+LAUNCH_COUNTS: dict[str, list[dict[str, int]]] = {
+    "skips-only-besides-passes": [{"total": 5, "passed": 4, "skipped": 1}],
+    "a-failure": [{"total": 5, "passed": 3, "failed": 1, "skipped": 1}],
+    "all-skipped": [{"total": 2, "skipped": 2}],
+    "failure-arrives-late": [{"total": 4, "passed": 3, "skipped": 1}, {"total": 5, "passed": 3, "failed": 1, "skipped": 1}],
+    "never-settles": [{"total": n, "passed": n} for n in range(1, 10)],
+}
+
 THREE_TESTS = '<testsuites><testsuite><testcase name="a"/><testcase name="b"/><testcase name="c"/></testsuite></testsuites>'
 
 
 @pytest.fixture
-def stand_in() -> Iterator[str]:
+def finish_requests() -> list[dict[str, object]]:
+    """The bodies of the finish requests the stand-in receives."""
+    return []
+
+
+@pytest.fixture
+def stand_in(finish_requests: list[dict[str, object]]) -> Iterator[str]:
     """Serve the finish and launch-read endpoints on a free local port and yield its URL."""
     reads: dict[str, int] = {}
 
@@ -43,11 +58,17 @@ def stand_in() -> Iterator[str]:
             self.wfile.write(json.dumps(body).encode())
 
         def do_PUT(self) -> None:  # a finish request
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            finish_requests.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0)))))
             self._answer(200, {})
 
         def do_GET(self) -> None:  # a read of the launch's test total
             launch = self.path.rsplit("/", 1)[-1]
+            if launch in LAUNCH_COUNTS:
+                counts = LAUNCH_COUNTS[launch]
+                executions = counts[min(reads.get(launch, 0), len(counts) - 1)]
+                reads[launch] = reads.get(launch, 0) + 1
+                self._answer(200, {"statistics": {"executions": executions}})
+                return
             answers = LAUNCH_TOTALS.get(launch, [0])
             total = answers[min(reads.get(launch, 0), len(answers) - 1)]
             reads[launch] = reads.get(launch, 0) + 1
@@ -207,3 +228,48 @@ def test_a_non_finite_timeout_is_incomplete_and_does_not_hang(tmp_path: Path, st
     assert process.returncode == 0
     assert outputs == {"complete": "false"}
     assert "completeness-timeout must be a finite number of seconds" in process.stdout
+
+
+@pytest.mark.parametrize(
+    ("launch", "status"),
+    [
+        pytest.param("skips-only-besides-passes", "PASSED", id="passes-and-skips"),
+        pytest.param("a-failure", None, id="a-failure-is-left-to-reportportal"),
+        pytest.param("all-skipped", None, id="nothing-passed-is-left-to-reportportal"),
+        pytest.param("failure-arrives-late", None, id="a-late-failure-is-not-overridden"),
+        pytest.param("never-settles", None, id="counts-still-changing"),
+    ],
+)
+def test_a_launch_that_passed_with_skips_is_finished_as_passed(
+    tmp_path: Path, stand_in: str, finish_requests: list[dict[str, object]], launch: str, status: str | None
+) -> None:
+    """Given skips-fail-launch false, only a launch with passes and no failures is finished as PASSED, once its counts settle."""
+    # Act
+    process, _ = finish(tmp_path, RP_LAUNCH_UUID=launch, RP_ENDPOINT=stand_in, INPUT_SKIPS_FAIL_LAUNCH="false")
+
+    # Assert
+    assert process.returncode == 0
+    assert [request.get("status") for request in finish_requests] == [status]
+
+
+@pytest.mark.parametrize("setting", ["true", ""])
+def test_skips_keep_failing_the_launch_unless_asked_otherwise(
+    tmp_path: Path, stand_in: str, finish_requests: list[dict[str, object]], setting: str
+) -> None:
+    """Given skips-fail-launch left at its default, the finish request carries no status and ReportPortal decides."""
+    # Act
+    process, _ = finish(tmp_path, RP_LAUNCH_UUID="skips-only-besides-passes", RP_ENDPOINT=stand_in, INPUT_SKIPS_FAIL_LAUNCH=setting)
+
+    # Assert
+    assert process.returncode == 0
+    assert [request.get("status") for request in finish_requests] == [None]
+
+
+def test_an_unreadable_launch_is_still_finished_without_a_status(tmp_path: Path) -> None:
+    """Given a launch whose counts cannot be read, the step warns, still exits zero and sends no status."""
+    # Act
+    process, _ = finish(tmp_path, RP_LAUNCH_UUID="x", RP_ENDPOINT="http://127.0.0.1:9", INPUT_SKIPS_FAIL_LAUNCH="false")
+
+    # Assert
+    assert process.returncode == 0
+    assert "ReportPortal launch status not set" in process.stdout

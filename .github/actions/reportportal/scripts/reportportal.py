@@ -31,6 +31,8 @@ HEALTH_ATTEMPTS = 15
 HEALTH_INTERVAL_SECONDS = 2
 REQUEST_TIMEOUT_SECONDS = 30
 COMPLETENESS_POLL_SECONDS = 2
+SETTLE_READS = 4
+SETTLE_SECONDS = 2
 DEFAULT_COMPLETENESS_TIMEOUT_SECONDS = 180
 
 # URLError and HTTPError are OSErrors; ValueError covers a response body that is not JSON.
@@ -348,6 +350,12 @@ def expected_items(patterns: str) -> int:
     return total
 
 
+def executions_of(launch: Mapping[str, Any]) -> dict[str, int]:
+    """Return a launch's test counts by outcome. A launch with no tests yet has no counts."""
+    executions = (launch.get("statistics") or {}).get("executions") or {}
+    return {outcome: int(count or 0) for outcome, count in executions.items()}
+
+
 def read_launch_total(url: str, api_key: str) -> LaunchReading:
     """Read how many tests ReportPortal holds for a launch.
 
@@ -362,8 +370,7 @@ def read_launch_total(url: str, api_key: str) -> LaunchReading:
         The total, or the reason it could not be read.
     """
     try:
-        executions = (request_json("GET", url, api_key, None).get("statistics") or {}).get("executions") or {}
-        return LaunchReading(int(executions.get("total") or 0), "")
+        return LaunchReading(executions_of(request_json("GET", url, api_key, None)).get("total", 0), "")
     except REQUEST_ERRORS as error:
         return LaunchReading(None, describe(error))
 
@@ -457,10 +464,63 @@ def check_completeness(patterns: str) -> None:
     )
 
 
+class StatusChoice(NamedTuple):
+    """The status to finish a launch with, and why there is none when something stopped it."""
+
+    status: str | None  # None leaves the status to ReportPortal
+    problem: str  # why the counts could not be used, empty when they could
+
+
+def passing_status(executions: Mapping[str, int]) -> str | None:
+    """Return PASSED when tests passed and none failed or was interrupted, otherwise None.
+
+    ReportPortal marks a launch FAILED when any test was skipped, even if none failed. A launch with
+    a failure, or with no passed test at all (every test skipped, or none run), is left to ReportPortal.
+
+    Args:
+        executions: The launch's test counts by outcome.
+
+    Returns:
+        "PASSED", or None to let ReportPortal decide.
+    """
+    if executions.get("failed", 0) or executions.get("interrupted", 0):
+        return None
+    return "PASSED" if executions.get("passed", 0) else None
+
+
+def choose_status(url: str, api_key: str) -> StatusChoice:
+    """Decide the status to finish a launch with, reading its counts until two reads agree.
+
+    ReportPortal processes results asynchronously, so a failure that has just been reported may not
+    be counted yet. Two identical reads, two seconds apart, mean the counts have settled.
+
+    Args:
+        url: The launch-by-uuid endpoint.
+        api_key: The API key to authenticate with.
+
+    Returns:
+        The status, or None with the reason when the counts could not be read or did not settle.
+    """
+    previous: dict[str, int] | None = None
+    for attempt in range(SETTLE_READS):
+        try:
+            executions = executions_of(request_json("GET", url, api_key, None))
+        except REQUEST_ERRORS as error:
+            return StatusChoice(None, f"The launch could not be read ({describe(error)})")
+        if executions == previous:
+            return StatusChoice(passing_status(executions), "")
+        previous = executions
+        if attempt < SETTLE_READS - 1:
+            time.sleep(SETTLE_SECONDS)
+    return StatusChoice(None, "The launch's test counts were still changing")
+
+
 def finish() -> None:
     """Finish the launch that start created and, when asked, check that every test reached it.
 
-    ReportPortal derives the launch status from the test results. Does nothing when no launch was started.
+    ReportPortal derives the launch status from the test results, unless skips-fail-launch is false and
+    the launch passed with skips, in which case it is finished as PASSED. Does nothing when no launch
+    was started.
     """
     env = os.environ
     launch_uuid = env.get("RP_LAUNCH_UUID")
@@ -468,8 +528,16 @@ def finish() -> None:
         return  # reporting was off, so there is nothing to finish
     patterns = env.get("INPUT_JUNIT_PATHS", "")
     url = f"{env['RP_ENDPOINT']}/api/v2/{env['RP_PROJECT_NAME']}/launch/{launch_uuid}/finish"
+    body = {"endTime": now_iso()}
+    if env.get("INPUT_SKIPS_FAIL_LAUNCH") == "false":
+        launch_url = f"{env['RP_ENDPOINT']}/api/v1/{env['RP_PROJECT_NAME']}/launch/uuid/{launch_uuid}"
+        choice = choose_status(launch_url, env["RP_API_KEY"])
+        if choice.problem:
+            warn("ReportPortal launch status not set", f"{choice.problem}, so ReportPortal decides the status.")
+        if choice.status:
+            body["status"] = choice.status
     try:
-        request_json("PUT", url, env["RP_API_KEY"], {"endTime": now_iso()})
+        request_json("PUT", url, env["RP_API_KEY"], body)
     except REQUEST_ERRORS as error:
         warn("ReportPortal launch not finished", f"{describe(error)}. The launch stays in progress until ReportPortal closes it.")
         if patterns:
