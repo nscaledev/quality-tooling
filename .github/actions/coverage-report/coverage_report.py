@@ -80,7 +80,7 @@ def package_table(rows, limit=20):
     # Drop the prefix every package shares, such as a Go module path, cut at a separator.
     names = [name for name, _, _ in rows]
     first, last = min(names), max(names)
-    prefix = first[: next((i for i, (a, b) in enumerate(zip(first, last)) if a != b), len(first))]
+    prefix = first[: next((i for i, (a, b) in enumerate(zip(first, last)) if a != b), len(first))] if len(names) > 1 else ""
     prefix = prefix[: max(prefix.rfind("/"), prefix.rfind(".")) + 1]
     if any(name == prefix for name in names):
         prefix = ""

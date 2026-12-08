@@ -110,6 +110,7 @@ class Packages(unittest.TestCase):
         table = coverage_report.package_table([("app", 1, 2), ("app.api", 1, 2)])
         self.assertIn("| `app` |", table)
         self.assertIn("| `app.api` |", table)
+        self.assertIn("| `app.api` |", coverage_report.package_table([("app.api", 1, 2)]))
 
 
 class Total(unittest.TestCase):
