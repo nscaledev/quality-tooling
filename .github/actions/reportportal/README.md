@@ -127,7 +127,6 @@ Some ideas for dashboards, each built on a filter over the attributes above. A f
 - Leftover JUnit files from an earlier run in a persistent workspace are counted too and inflate `expected-items`, so clean the report directory before the tests run.
 - A pytest collection error is written to the JUnit file as a test case with an `<error>`, but ReportPortal never receives an item for it, so the check counts it as one missing test. The run has already failed in that case.
 - `RP_API_KEY` is exported to every later step in the job. It only grants write access to the projects the CI user belongs to.
-- Launches that held skipped tests and no failures showed as FAILED, even with `rp_is_skipped_an_issue=false`. That option removed the "to investigate" defects but did not change the status of the launches we saw. We have not established why, so read the pass, fail and skip counts, not the status, when a run skips tests.
 
 ## Troubleshooting
 
