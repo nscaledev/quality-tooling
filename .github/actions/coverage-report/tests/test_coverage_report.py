@@ -13,10 +13,10 @@ COMMON = ["--title", "Unit-test coverage", "--marker", "<!-- coverage-report -->
           "--head-sha", "0123456789abcdef", "--run-url", "https://example.invalid/run/1", "--measured-path", "src/app"]
 
 
-def report(xml, diff_json=""):
+def report(xml, diff_json="", *extra):
     with tempfile.TemporaryDirectory() as tmp:
         output = Path(tmp) / "report.md"
-        coverage_report.main(["report", "--xml", str(xml), "--diff-json", diff_json, "--output", str(output), *COMMON])
+        coverage_report.main(["report", "--xml", str(xml), "--diff-json", diff_json, "--output", str(output), *COMMON, *extra])
         return output.read_text() if output.exists() else None
 
 
@@ -68,6 +68,10 @@ class Report(unittest.TestCase):
             text = report(FIXTURES / "cobertura.xml", diff_file(tmp, {"foo": 1}))
         self.assertIn("**75.0%**", text)
         self.assertIn("unavailable, diff-cover did not run", text)
+
+    def test_footer_ends_the_report(self):
+        text = report(FIXTURES / "cobertura.xml", "", "--footer", "  Only 3 of 10 shards reported.\n")
+        self.assertTrue(text.endswith("\n\nOnly 3 of 10 shards reported.\n"))
 
     def test_missing_xml_writes_nothing(self):
         self.assertIsNone(report(FIXTURES / "missing.xml"))

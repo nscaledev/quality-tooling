@@ -99,6 +99,7 @@ def main(argv=None):
     report.add_argument("--head-sha", required=True)
     report.add_argument("--run-url", required=True)
     report.add_argument("--measured-path", default="")
+    report.add_argument("--footer", default="")
     capped = commands.add_parser("cap")
     capped.add_argument("--limit", type=int, required=True)
     capped.add_argument("source")
@@ -127,6 +128,8 @@ def main(argv=None):
     except (KeyError, TypeError, AttributeError) as error:
         print(f"::warning::diff-cover's output has an unexpected shape ({error!r}); reporting the total only.")
         text = render(*render_args, None)
+    if args.footer.strip():
+        text += f"\n{args.footer.strip()}\n"
     Path(args.output).write_text(text, encoding="utf-8")
     return 0
 

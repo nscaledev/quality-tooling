@@ -15,11 +15,11 @@ The report shows:
 For 1a2b3c4 ([CI run](https://github.com/OWNER/REPO/actions/runs/1)).
 
 - Total coverage of `src/app`, lines and branches: **91.2%**
-- Changed-line coverage: **25%** (1 of 4 lines)
+- Changed-line coverage: **50%** (5 of 10 lines)
 
 Uncovered changed lines:
 
-- `src/app/api.py`: 224, 260-261
+- `src/app/api.py`: 12-15, 40
 ```
 
 The action is report-only. It never fails the job: every step continues on error, and a missing or unreadable coverage file only skips the report. It sends nothing outside GitHub. Producing the coverage XML stays with the caller; convert other formats to Cobertura first, for example a Go profile with `gocover-cobertura`.
@@ -52,6 +52,8 @@ jobs:
 
       - name: Report coverage
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        continue-on-error: true
+        timeout-minutes: 5
         uses: nscaledev/quality-tooling/.github/actions/coverage-report@main
         with:
           coverage-xml: coverage.xml
@@ -66,13 +68,24 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: write
+    concurrency:
+      group: coverage-comment-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     steps:
       - uses: nscaledev/quality-tooling/.github/actions/coverage-report@main
+        continue-on-error: true
+        timeout-minutes: 5
         with:
           mode: comment
 ```
 
 The job-level `if` on `coverage-comment` only saves starting a runner; the action checks the same conditions itself. Pin the action by commit SHA instead of `@main` if your repository pins actions.
+
+Keep `continue-on-error` and `timeout-minutes` on both `uses:` steps. Every step inside the action already continues on error, but a composite action cannot set a time limit on its own steps, so a stuck package download or GitHub API call would otherwise hold the job until the job's own time limit and fail it.
+
+The `concurrency` group lets only one comment job per pull request run at a time, so two quick pushes cannot both create a comment.
+
+With a shallow checkout that has only the merge commit, set `compare-branch: HEAD^1` instead of fetching the full history.
 
 ## Inputs
 
@@ -84,8 +97,8 @@ The job-level `if` on `coverage-comment` only saves starting a runner; the actio
 | `measured-path` | report | | Path the coverage measures, such as `src/app`, shown in the report. |
 | `title` | report | `Unit-test coverage` | Heading of the report. |
 | `marker` | both | `<!-- coverage-report -->` | Hidden HTML comment the report starts with. Use the same value in both modes, and a different one for each report on the same pull request. |
+| `footer` | report | | Markdown added at the end of the report, such as a note that only some test shards reported. |
 | `artifact-name` | both | `coverage-report` | Artifact that carries the report from one mode to the other. Like `marker`, use a different one for each report in a workflow run; a later upload with the same name replaces the earlier one, so in a test matrix report from one shard only. |
-| `diff-cover-version` | report | `12.0.0` | Exact diff-cover version, installed into its own virtual environment. It needs Python 3.11 or newer on the runner, as on `ubuntu-24.04`. |
 | `github-token` | comment | `github.token` | Token to comment with; needs `pull-requests: write`. The earlier comment is looked up among those by `github-actions[bot]`, so keep the default token. |
 
 ## Outputs
@@ -101,6 +114,10 @@ The job-level `if` on `coverage-comment` only saves starting a runner; the actio
 - **A new comment on every push**: `marker` differs between the two modes, or `github-token` is not the job token.
 - **"The downloaded report does not start with this marker"**: two reports share one `artifact-name`. Give each report its own `marker` and `artifact-name`.
 - **The comment shows an older commit**: no report was written for the latest push, for example because the tests stopped before writing the XML, so the earlier comment stays. Its "For <sha>" line says which commit it describes. A run for an older push that finishes after a newer one leaves the comment alone.
+
+## diff-cover
+
+diff-cover and its dependencies are installed from `requirements.txt`, pinned by hash, into their own virtual environment. That needs Python 3.11 or newer on the runner, as on `ubuntu-24.04`. To upgrade, regenerate the file with the command at its top.
 
 ## Tests
 

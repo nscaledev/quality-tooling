@@ -31,14 +31,14 @@ inputs:
     description: 'Hidden HTML comment the report starts with. The comment mode finds its earlier comment by it, so use the same value in both modes and a different one for each report on the same pull request.'
     required: false
     default: '<!-- coverage-report -->'
+  footer:
+    description: 'Markdown added at the end of the report, such as a note that only some test shards reported. Leave empty to leave it out.'
+    required: false
+    default: ''
   artifact-name:
     description: 'Name of the artifact that carries the report from the report mode to the comment mode.'
     required: false
     default: 'coverage-report'
-  diff-cover-version:
-    description: 'Version of diff-cover to install. It needs Python 3.11 or newer on the runner.'
-    required: false
-    default: '12.0.0'
   github-token:
     description: 'Token the comment mode posts with. It needs pull-requests: write.'
     required: false
@@ -57,10 +57,11 @@ runs:
       continue-on-error: true
       shell: bash
       env:
-        VERSION: ${{ inputs.diff-cover-version }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         python3 -m venv "$RUNNER_TEMP/coverage-report-venv"
-        "$RUNNER_TEMP/coverage-report-venv/bin/pip" install --quiet --disable-pip-version-check "diff-cover==${VERSION}"
+        "$RUNNER_TEMP/coverage-report-venv/bin/pip" install --quiet --disable-pip-version-check \
+          --require-hashes --only-binary :all: -r "$ACTION_PATH/requirements.txt"
 
     - name: Write the coverage report
       id: report
@@ -74,6 +75,7 @@ runs:
         MEASURED_PATH: ${{ inputs.measured-path }}
         TITLE: ${{ inputs.title }}
         MARKER: ${{ inputs.marker }}
+        FOOTER: ${{ inputs.footer }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
@@ -95,7 +97,7 @@ runs:
         python3 "$ACTION_PATH/coverage_report.py" report \
           --xml "$COVERAGE_XML" --diff-json "$diff_json" --output "$out/coverage-report.md" \
           --title "$TITLE" --marker "$MARKER" --head-sha "$HEAD_SHA" --run-url "$RUN_URL" \
-          --measured-path "$MEASURED_PATH"
+          --measured-path "$MEASURED_PATH" --footer "$FOOTER"
         if [ -f "$out/coverage-report.md" ]; then
           cat "$out/coverage-report.md" >> "$GITHUB_STEP_SUMMARY"
           echo "report-path=$out/coverage-report.md" >> "$GITHUB_OUTPUT"
