@@ -8,6 +8,7 @@ Standard library only, so it runs on any runner's python3.
 
 import argparse
 import json
+import os
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -40,13 +41,54 @@ def total(xml_path):
     if measured == 0:
         return None
     covered = count("lines-covered") + count("branches-covered")
-    percent = 100 * covered / measured
-    # Like coverage.py, never round a partial result up to 100.0 or down to 0.0.
+    return as_percent(covered, measured), "lines and branches" if branches else "lines"
+
+
+def as_percent(covered, measured):
+    """Percent text that, like coverage.py, never rounds a partial result up to 100.0 or down to 0.0."""
+    value = 100 * covered / measured
     if covered < measured:
-        percent = min(percent, 99.9)
+        value = min(value, 99.9)
     if covered > 0:
-        percent = max(percent, 0.1)
-    return f"{percent:.1f}", "lines and branches" if branches else "lines"
+        value = max(value, 0.1)
+    return f"{value:.1f}"
+
+
+def packages(xml_path):
+    """Line coverage per Cobertura package, lowest first: [(name, covered, measured)].
+
+    Lines are counted once per file and line number, since a Go profile merged from
+    several -coverpkg runs can list the same line more than once.
+    """
+    hits = {}
+    for package in ET.parse(xml_path).getroot().iter("package"):
+        name = package.get("name") or "."
+        for cls in package.iter("class"):
+            for line in cls.iter("line"):
+                key = (name, cls.get("filename"), line.get("number"))
+                hits[key] = hits.get(key, False) or int(float(line.get("hits") or 0)) > 0
+    counts = {}
+    for (name, _, _), hit in hits.items():
+        covered, measured = counts.get(name, (0, 0))
+        counts[name] = (covered + hit, measured + 1)
+    return sorted(((n, c, m) for n, (c, m) in counts.items()), key=lambda p: (p[1] / p[2], p[0]))
+
+
+def package_table(rows, limit=20):
+    """A collapsed Markdown table of the lowest-covered packages."""
+    if not rows:
+        return ""
+    # Drop the prefix every package shares, such as a Go module path, cut at a separator.
+    names = [name for name, _, _ in rows]
+    prefix = os.path.commonprefix(names) if len(names) > 1 else ""
+    prefix = prefix[: max(prefix.rfind("/"), prefix.rfind(".")) + 1]
+    if any(name == prefix for name in names):
+        prefix = ""
+    shown = [f"| `{name[len(prefix):]}` | {as_percent(covered, measured)}% ({covered} of {measured}) |"
+             for name, covered, measured in rows[:limit]]
+    more = f"\n{len(rows) - limit} more packages are not shown.\n" if len(rows) > limit else ""
+    return (f"\n<details><summary>Line coverage by package, lowest first ({len(rows)} {'package' if len(rows) == 1 else 'packages'})</summary>\n\n"
+            "| Package | Lines |\n| --- | --- |\n" + "\n".join(shown) + "\n" + more + "\n</details>\n")
 
 
 def render(title, marker, head_sha, run_url, measured_path, total_result, diff):
@@ -128,6 +170,10 @@ def main(argv=None):
     except (KeyError, TypeError, AttributeError) as error:
         print(f"::warning::diff-cover's output has an unexpected shape ({error!r}); reporting the total only.")
         text = render(*render_args, None)
+    try:
+        text += package_table(packages(args.xml))
+    except (OSError, ET.ParseError, ValueError) as error:
+        print(f"::warning::Cannot list coverage by package: {error}")
     if args.footer.strip():
         text += f"\n{args.footer.strip()}\n"
     Path(args.output).write_text(text, encoding="utf-8")

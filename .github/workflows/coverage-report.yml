@@ -59,14 +59,16 @@ jobs:
 
   comment:
     # Posts the self-test report on this pull request, then updates the same comment on later pushes.
-    # Fork pull requests get a read-only token, so the action skips the comment there.
+    # Fork and Dependabot pull requests get a read-only token, so the action skips the comment there.
     name: comment from the fixture report
     needs: report
     if: >-
       ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository }}
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pull-requests: write
     steps:
       - name: Checkout

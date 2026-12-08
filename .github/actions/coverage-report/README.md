@@ -6,7 +6,8 @@ The report shows:
 
 - the total coverage in the XML file, lines and branches when it measures branches;
 - the coverage of the lines the pull request changes, from [diff-cover](https://github.com/Bachmann1234/diff_cover), or a plain "n/a" when it changes no measured lines;
-- the uncovered changed lines per file, folded into ranges such as `12-15, 40`.
+- the uncovered changed lines per file, folded into ranges such as `12-15, 40`;
+- line coverage per package, lowest first, in a collapsed table: the 20 lowest, without the prefix every package name shares, such as a Go module path.
 
 ```markdown
 <!-- coverage-report -->
@@ -20,6 +21,16 @@ For 1a2b3c4 ([CI run](https://github.com/OWNER/REPO/actions/runs/1)).
 Uncovered changed lines:
 
 - `src/app/api.py`: 12-15, 40
+
+<details><summary>Line coverage by package, lowest first (3 packages)</summary>
+
+| Package | Lines |
+| --- | --- |
+| `app.api` | 84.0% (84 of 100) |
+| `app` | 92.5% (37 of 40) |
+| `app.models` | 100.0% (60 of 60) |
+
+</details>
 ```
 
 The action is report-only. It never fails the job: every step continues on error, and a missing or unreadable coverage file only skips the report. It sends nothing outside GitHub. Producing the coverage XML stays with the caller; convert other formats to Cobertura first, for example a Go profile with `gocover-cobertura`.

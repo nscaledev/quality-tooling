@@ -48,6 +48,8 @@ class Report(unittest.TestCase):
             "- Total coverage of `src/app`, lines and branches: **75.0%**\n"
             "- Changed-line coverage: **50%** (5 of 10 lines)\n\n"
             "Uncovered changed lines:\n\n- `src/app/a.py`: 12-15, 40\n"
+            "\n<details><summary>Line coverage by package, lowest first (1 package)</summary>\n\n"
+            "| Package | Lines |\n| --- | --- |\n| `fixture` | 83.3% (5 of 6) |\n\n</details>\n"
         ))
 
     def test_no_measured_lines_changed_is_na(self):
@@ -75,6 +77,39 @@ class Report(unittest.TestCase):
 
     def test_missing_xml_writes_nothing(self):
         self.assertIsNone(report(FIXTURES / "missing.xml"))
+
+
+class Packages(unittest.TestCase):
+    def test_lowest_first_and_repeated_lines_counted_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "coverage.xml"
+            path.write_text(
+                '<coverage><packages>'
+                '<package name="b"><classes><class filename="b.go"><lines>'
+                '<line number="1" hits="0"/><line number="1" hits="2"/><line number="2" hits="1"/>'
+                '</lines></class></classes></package>'
+                '<package name="a"><classes><class filename="a.go"><lines>'
+                '<line number="1" hits="0"/><line number="2" hits="1"/>'
+                '</lines></class></classes></package>'
+                '<package name="empty"/>'
+                '</packages></coverage>')
+            self.assertEqual(coverage_report.packages(path), [("a", 1, 2), ("b", 2, 2)])
+
+    def test_table_is_capped(self):
+        rows = [(f"p{i}", 1, 2) for i in range(25)]
+        table = coverage_report.package_table(rows)
+        self.assertIn("(25 packages)", table)
+        self.assertEqual(table.count("| `p"), 20)
+        self.assertIn("5 more packages are not shown.", table)
+        self.assertEqual(coverage_report.package_table([]), "")
+
+    def test_shared_prefix_is_dropped(self):
+        table = coverage_report.package_table([("example.com/mod/src/a", 1, 2), ("example.com/mod/src/ab", 1, 2)])
+        self.assertIn("| `a` |", table)
+        self.assertIn("| `ab` |", table)
+        table = coverage_report.package_table([("app", 1, 2), ("app.api", 1, 2)])
+        self.assertIn("| `app` |", table)
+        self.assertIn("| `app.api` |", table)
 
 
 class Total(unittest.TestCase):
