@@ -1,0 +1,130 @@
+"""Turn a Cobertura coverage XML file and diff-cover's JSON into a short Markdown report.
+
+Standard library only, so it runs on any runner's python3.
+
+    coverage_report.py report --xml coverage.xml --diff-json diff-cover.json --output report.md ...
+    coverage_report.py cap --limit 60000 report.md body.md
+"""
+
+import argparse
+import json
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+def spans(numbers):
+    """Fold line numbers into ranges: [12, 13, 14, 15, 40] -> "12-15, 40"."""
+    runs = []
+    for number in sorted(set(numbers)):
+        if runs and number == runs[-1][1] + 1:
+            runs[-1][1] = number
+        else:
+            runs.append([number, number])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def total(xml_path):
+    """Total coverage from the Cobertura root, with branches when the file measures any.
+
+    Returns (percent text, what was measured), or None when the file measures nothing.
+    Lines and branches are counted together, as coverage.py's own total does.
+    """
+    root = ET.parse(xml_path).getroot()
+
+    def count(name):
+        return int(float(root.get(name) or 0))
+
+    lines, branches = count("lines-valid"), count("branches-valid")
+    measured = lines + branches
+    if measured == 0:
+        return None
+    covered = count("lines-covered") + count("branches-covered")
+    percent = 100 * covered / measured
+    # Like coverage.py, never round a partial result up to 100.0 or down to 0.0.
+    if covered < measured:
+        percent = min(percent, 99.9)
+    if covered > 0:
+        percent = max(percent, 0.1)
+    return f"{percent:.1f}", "lines and branches" if branches else "lines"
+
+
+def render(title, marker, head_sha, run_url, measured_path, total_result, diff):
+    of = f" of `{measured_path}`" if measured_path else ""
+    under = f" under `{measured_path}`" if measured_path else ""
+    lines = [marker, f"## {title}", "", f"For {head_sha[:7]} ([CI run]({run_url})).", ""]
+    if total_result:
+        percent, measured = total_result
+        lines.append(f"- Total coverage{of}, {measured}: **{percent}%**")
+    else:
+        lines.append(f"- Total coverage: n/a, the coverage report measures no lines{under}.")
+
+    if diff is None:
+        lines.append("- Changed-line coverage: unavailable, diff-cover did not run; see the job log.")
+        return "\n".join(lines) + "\n"
+
+    changed = diff["total_num_lines"]
+    if changed == 0:
+        lines.append(f"- Changed-line coverage: n/a, this PR changes no measured lines{under}.")
+        return "\n".join(lines) + "\n"
+
+    covered = changed - diff["total_num_violations"]
+    lines.append(f"- Changed-line coverage: **{diff['total_percent_covered']}%** ({covered} of {changed} lines)")
+    uncovered = [
+        f"- `{path}`: {spans(stats['violation_lines'])}"
+        for path, stats in diff["src_stats"].items()
+        if stats["violation_lines"]
+    ]
+    if uncovered:
+        lines += ["", "Uncovered changed lines:", "", *uncovered]
+    return "\n".join(lines) + "\n"
+
+
+def cap(text, limit):
+    """Keep a comment under GitHub's size limit, pointing to the job summary for the rest."""
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit("\n", 1)[0] + "\n\n_Report truncated; the full report is in the CI run's job summary._\n"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    report = commands.add_parser("report")
+    report.add_argument("--xml", required=True)
+    report.add_argument("--diff-json", default="")
+    report.add_argument("--output", required=True)
+    report.add_argument("--title", required=True)
+    report.add_argument("--marker", required=True)
+    report.add_argument("--head-sha", required=True)
+    report.add_argument("--run-url", required=True)
+    report.add_argument("--measured-path", default="")
+    capped = commands.add_parser("cap")
+    capped.add_argument("--limit", type=int, required=True)
+    capped.add_argument("source")
+    capped.add_argument("target")
+    args = parser.parse_args(argv)
+
+    if args.command == "cap":
+        text = Path(args.source).read_text(encoding="utf-8")
+        Path(args.target).write_text(cap(text, args.limit), encoding="utf-8")
+        return 0
+
+    try:
+        total_result = total(args.xml)
+    except (OSError, ET.ParseError, ValueError) as error:
+        print(f"::warning::No coverage report written: cannot read {args.xml}: {error}")
+        return 0
+    diff = None
+    if args.diff_json:
+        try:
+            diff = json.loads(Path(args.diff_json).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            print(f"::warning::Cannot read diff-cover's output {args.diff_json}: {error}")
+    text = render(args.title, args.marker, args.head_sha, args.run_url, args.measured_path, total_result, diff)
+    Path(args.output).write_text(text, encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

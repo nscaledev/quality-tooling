@@ -1,0 +1,89 @@
+name: Coverage Report Action
+
+on:
+  pull_request:
+    paths:
+      - '.github/actions/coverage-report/**'
+      - '.github/workflows/coverage-report.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/actions/coverage-report/**'
+      - '.github/workflows/coverage-report.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: formatter unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run tests
+        run: python3 -m unittest discover -s .github/actions/coverage-report/tests -v
+
+  report:
+    # Runs the action on a fixture. This pull request changes no line the fixture measures,
+    # so the report must show the total and an n/a changed-line coverage, which proves the
+    # pinned diff-cover installed and ran.
+    name: report on a fixture
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Report coverage
+        id: coverage
+        uses: ./.github/actions/coverage-report
+        with:
+          coverage-xml: .github/actions/coverage-report/tests/fixtures/cobertura.xml
+          title: Coverage report self-test
+          marker: '<!-- coverage-report-self-test -->'
+          artifact-name: coverage-report-self-test
+
+      - name: Check the report
+        env:
+          REPORT: ${{ steps.coverage.outputs.report-path }}
+        run: |
+          cat "$REPORT"
+          grep -qx '<!-- coverage-report-self-test -->' <(head -n 1 "$REPORT")
+          grep -qF -- '- Total coverage, lines and branches: **75.0%**' "$REPORT"
+          grep -qF -- '- Changed-line coverage: n/a, this PR changes no measured lines.' "$REPORT"
+
+  comment:
+    # Posts the self-test report on this pull request, then updates the same comment on later pushes.
+    # Fork pull requests get a read-only token, so the action skips the comment there.
+    name: comment from the fixture report
+    needs: report
+    if: >-
+      ${{ github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Comment coverage
+        uses: ./.github/actions/coverage-report
+        with:
+          mode: comment
+          marker: '<!-- coverage-report-self-test -->'
+          artifact-name: coverage-report-self-test
+
+      - name: Check there is exactly one coverage comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          count="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
+            --jq '.[] | select(.body | startswith("<!-- coverage-report-self-test -->")) | .id' | wc -l)"
+          [ "$count" -eq 1 ] || { echo "::error::Expected one coverage comment, found $count"; exit 1; }
