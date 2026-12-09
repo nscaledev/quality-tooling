@@ -156,13 +156,50 @@ class Total(unittest.TestCase):
             return coverage_report.total(path)
 
     def test_lines_only(self):
-        self.assertEqual(self.total_of('lines-valid="8" lines-covered="6" branches-valid="0"'), ("75.0", "lines"))
+        self.assertEqual(self.total_of('lines-valid="8" lines-covered="6" branches-valid="0"'), ("75.0", "lines", 0.75))
 
     def test_partial_coverage_never_shows_100(self):
         self.assertEqual(self.total_of('lines-valid="10000" lines-covered="9999"')[0], "99.9")
 
     def test_nothing_measured(self):
         self.assertIsNone(self.total_of('lines-valid="0"'))
+
+
+class Baseline(unittest.TestCase):
+    """The fixture measures 6 lines and 2 branches, 6 of 8 covered (75.0%); package fixture has 5 of 6 lines."""
+
+    BASE = ('<coverage lines-valid="6" lines-covered="4" branches-valid="2" branches-covered="1"><packages>'
+            '<package name="fixture"><classes><class filename="fixture.py"><lines>'
+            '<line number="1" hits="1"/><line number="2" hits="1"/><line number="3" hits="1"/>'
+            '<line number="4" hits="1"/><line number="5" hits="0"/><line number="6" hits="0"/>'
+            '</lines></class></classes></package></packages></coverage>')
+
+    def with_baseline(self, xml, *extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base.xml"
+            base.write_text(xml)
+            return report(FIXTURES / "cobertura.xml", "", "--baseline-xml", str(base), *extra)
+
+    def test_total_and_packages_show_the_change_against_the_baseline(self):
+        text = self.with_baseline(self.BASE, "--baseline-branch", "main", "--baseline-sha", "abcdef0123")
+        self.assertIn("- Total coverage of `src/app`, lines and branches: **75.0%** (+12.5 vs main at abcdef0)\n", text)
+        self.assertIn("| Package | Lines | vs main |\n| --- | --- | --- |\n| `fixture` | 83.3% (5 of 6) | +16.7 |", text)
+
+    def test_a_package_the_baseline_lacks_is_new(self):
+        text = self.with_baseline(self.BASE.replace('name="fixture"', 'name="other"'), "--baseline-branch", "main")
+        self.assertIn("| `fixture` | 83.3% (5 of 6) | new |", text)
+
+    def test_no_change_shows_zero_not_a_signed_zero(self):
+        self.assertEqual(coverage_report.change(0.5, 0.5), "0.0")
+        self.assertEqual(coverage_report.change(0.5004, 0.5), "0.0")
+        self.assertEqual(coverage_report.change(0.4, 0.5), "-10.0")
+
+    def test_totals_of_different_kinds_are_not_compared(self):
+        text = self.with_baseline(self.BASE.replace('branches-valid="2"', 'branches-valid="0"'), "--baseline-branch", "main")
+        self.assertIn("- Total coverage of `src/app`, lines and branches: **75.0%**\n", text)
+
+    def test_an_unreadable_baseline_leaves_the_report_as_without_one(self):
+        self.assertEqual(self.with_baseline("not xml", "--baseline-branch", "main"), report(FIXTURES / "cobertura.xml"))
 
 
 class Cap(unittest.TestCase):
