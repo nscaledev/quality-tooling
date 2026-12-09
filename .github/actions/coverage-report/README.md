@@ -81,7 +81,8 @@ jobs:
       pull-requests: write
     concurrency:
       group: ${{ github.workflow }}-coverage-comment-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      cancel-in-progress: false
+      queue: max
     steps:
       - uses: nscaledev/quality-tooling/.github/actions/coverage-report@main
         continue-on-error: true
@@ -94,7 +95,7 @@ The job-level `if` on `coverage-comment` only saves starting a runner; the actio
 
 Keep `continue-on-error` and `timeout-minutes` on both `uses:` steps. Every step inside the action already continues on error, but a composite action cannot set a time limit on its own steps, so a stuck package download or GitHub API call would otherwise hold the job until the job's own time limit and fail it.
 
-The `concurrency` group lets only one comment job per workflow and pull request run at a time, so two quick pushes cannot both create a comment. If one workflow posts more than one report, add the report's name to the group as well, or the comment jobs cancel each other.
+The `concurrency` group lets only one comment job per workflow and pull request run at a time, so two quick pushes cannot both create a comment. It queues jobs rather than cancelling them: GitHub orders jobs by when they reach the group, so with `cancel-in-progress: true` a late job for an older commit could cancel the current commit's job and then skip its own stale report, leaving no current comment. `queue: max` keeps every pending job too, so a stale one cannot replace the current one while it waits. If one workflow posts more than one report, add the report's name to the group as well, or the comment jobs cancel each other.
 
 Instead of fetching the full history, you can check out with `fetch-depth: 2` and set `compare-branch: HEAD^1`: on a pull request the checkout is the merge commit, and its first parent is the base branch. With `fetch-depth: 1`, `HEAD^1` does not exist and changed lines are not measured.
 
