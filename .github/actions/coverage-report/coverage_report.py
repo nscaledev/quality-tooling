@@ -56,21 +56,21 @@ def as_percent(covered, measured):
 def packages(xml_path):
     """Line coverage per Cobertura package, lowest first: [(name, covered, measured)].
 
-    Lines are counted once per file and line number, since a Go profile merged from
-    several -coverpkg runs can list the same line more than once.
+    Lines are counted as each class (file) lists them, like the root totals, so the rows add up
+    to them. A class can also list the same lines again under its methods; those are skipped.
     """
-    hits = {}
+    counts = {}
     for package in ET.parse(xml_path).getroot().iter("package"):
         name = package.get("name") or "."
-        for cls in package.iter("class"):
-            for line in cls.iter("line"):
-                key = (name, cls.get("filename"), line.get("number"))
-                hits[key] = hits.get(key, False) or int(float(line.get("hits") or 0)) > 0
-    counts = {}
-    for (name, _, _), hit in hits.items():
-        covered, measured = counts.get(name, (0, 0))
-        counts[name] = (covered + hit, measured + 1)
+        for line in package.iterfind("classes/class/lines/line"):
+            covered, measured = counts.get(name, (0, 0))
+            counts[name] = (covered + (int(float(line.get("hits") or 0)) > 0), measured + 1)
     return sorted(((n, c, m) for n, (c, m) in counts.items()), key=lambda p: (p[1] / p[2], p[0]))
+
+
+def code(text):
+    """A Markdown code span that a backtick in the text cannot end early."""
+    return "`" + text.replace("`", "'") + "`"
 
 
 def package_table(rows, limit=20):
@@ -81,10 +81,11 @@ def package_table(rows, limit=20):
     names = [name for name, _, _ in rows]
     first, last = min(names), max(names)
     prefix = first[: next((i for i, (a, b) in enumerate(zip(first, last)) if a != b), len(first))] if len(names) > 1 else ""
-    prefix = prefix[: max(prefix.rfind("/"), prefix.rfind(".")) + 1]
+    prefix = prefix[: prefix.rfind("/" if any("/" in name for name in names) else ".") + 1]
     if any(name == prefix for name in names):
         prefix = ""
-    shown = [f"| `{name[len(prefix):]}` | {as_percent(covered, measured)}% ({covered} of {measured}) |"
+    pipe = "\\|"  # a pipe inside a table cell, even in a code span, must be escaped
+    shown = [f"| {code(name[len(prefix):]).replace('|', pipe)} | {as_percent(covered, measured)}% ({covered} of {measured}) |"
              for name, covered, measured in rows[:limit]]
     more = f"\n{len(rows) - limit} more packages are not shown.\n" if len(rows) > limit else ""
     return (f"\n<details><summary>Line coverage by package, lowest first ({len(rows)} {'package' if len(rows) == 1 else 'packages'})</summary>\n\n"
@@ -92,8 +93,8 @@ def package_table(rows, limit=20):
 
 
 def render(title, marker, head_sha, run_url, measured_path, total_result, diff):
-    of = f" of `{measured_path}`" if measured_path else ""
-    under = f" under `{measured_path}`" if measured_path else ""
+    of = f" of {code(measured_path)}" if measured_path else ""
+    under = f" under {code(measured_path)}" if measured_path else ""
     lines = [marker, f"## {title}", "", f"For {head_sha[:7]} ([CI run]({run_url})).", ""]
     if total_result:
         percent, measured = total_result
@@ -107,13 +108,14 @@ def render(title, marker, head_sha, run_url, measured_path, total_result, diff):
 
     changed = diff["total_num_lines"]
     if changed == 0:
-        lines.append(f"- Changed-line coverage: n/a, this PR changes no measured lines{under}.")
+        lines.append(f"- Changed-line coverage: n/a, no changed line appears in the coverage report{under}. "
+                     "If the PR does change measured code, see Troubleshooting in the action's README.")
         return "\n".join(lines) + "\n"
 
     covered = changed - diff["total_num_violations"]
-    lines.append(f"- Changed-line coverage: **{diff['total_percent_covered']}%** ({covered} of {changed} lines)")
+    lines.append(f"- Changed-line coverage: **{as_percent(covered, changed)}%** ({covered} of {changed} lines)")
     uncovered = [
-        f"- `{path}`: {spans(stats['violation_lines'])}"
+        f"- {code(path)}: {spans(stats['violation_lines'])}"
         for path, stats in diff["src_stats"].items()
         if stats["violation_lines"]
     ]
@@ -126,7 +128,10 @@ def cap(text, limit):
     """Keep a comment under GitHub's size limit, pointing to the job summary for the rest."""
     if len(text) <= limit:
         return text
-    return text[:limit].rsplit("\n", 1)[0] + "\n\n_Report truncated; the full report is in the CI run's job summary._\n"
+    cut = text[:limit].rsplit("\n", 1)[0]
+    if cut.count("<details>") > cut.count("</details>"):
+        cut += "\n\n</details>"
+    return cut + "\n\n_Report truncated; the full report is in the CI run's job summary._\n"
 
 
 def main(argv=None):

@@ -46,7 +46,7 @@ class Report(unittest.TestCase):
             "<!-- coverage-report -->\n## Unit-test coverage\n\n"
             "For 0123456 ([CI run](https://example.invalid/run/1)).\n\n"
             "- Total coverage of `src/app`, lines and branches: **75.0%**\n"
-            "- Changed-line coverage: **50%** (5 of 10 lines)\n\n"
+            "- Changed-line coverage: **50.0%** (5 of 10 lines)\n\n"
             "Uncovered changed lines:\n\n- `src/app/a.py`: 12-15, 40\n"
             "\n<details><summary>Line coverage by package, lowest first (1 package)</summary>\n\n"
             "| Package | Lines |\n| --- | --- |\n| `fixture` | 83.3% (5 of 6) |\n\n</details>\n"
@@ -57,7 +57,7 @@ class Report(unittest.TestCase):
             text = report(FIXTURES / "cobertura.xml", diff_file(tmp, {
                 "total_num_lines": 0, "total_num_violations": 0, "total_percent_covered": 100, "src_stats": {},
             }))
-        self.assertIn("- Changed-line coverage: n/a, this PR changes no measured lines under `src/app`.\n", text)
+        self.assertIn("- Changed-line coverage: n/a, no changed line appears in the coverage report under `src/app`.", text)
         self.assertNotIn("Uncovered", text)
 
     def test_without_diff_cover_output_still_reports_the_total(self):
@@ -71,6 +71,25 @@ class Report(unittest.TestCase):
         self.assertIn("**75.0%**", text)
         self.assertIn("unavailable, diff-cover did not run", text)
 
+    def test_changed_line_percent_never_rounds_to_0(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = report(FIXTURES / "cobertura.xml", diff_file(tmp, {
+                "total_num_lines": 300, "total_num_violations": 299, "total_percent_covered": 0, "src_stats": {},
+            }))
+        self.assertIn("**0.3%** (1 of 300 lines)", text)
+
+    def test_backticks_in_paths_cannot_end_the_code_span(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = report(FIXTURES / "cobertura.xml", diff_file(tmp, {
+                "total_num_lines": 1, "total_num_violations": 1, "total_percent_covered": 0,
+                "src_stats": {"a`@b.py": {"violation_lines": [1]}},
+            }))
+        self.assertIn("- `a'@b.py`: 1\n", text)
+
+    def test_options_may_start_with_a_dash(self):
+        text = report(FIXTURES / "cobertura.xml", "", "--footer=---")
+        self.assertTrue(text.endswith("\n---\n"))
+
     def test_footer_ends_the_report(self):
         text = report(FIXTURES / "cobertura.xml", "", "--footer", "  Only 3 of 10 shards reported.\n")
         self.assertTrue(text.endswith("\n\nOnly 3 of 10 shards reported.\n"))
@@ -80,7 +99,7 @@ class Report(unittest.TestCase):
 
 
 class Packages(unittest.TestCase):
-    def test_lowest_first_and_repeated_lines_counted_once(self):
+    def test_lowest_first_and_lines_counted_as_listed(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "coverage.xml"
             path.write_text(
@@ -93,7 +112,18 @@ class Packages(unittest.TestCase):
                 '</lines></class></classes></package>'
                 '<package name="empty"/>'
                 '</packages></coverage>')
-            self.assertEqual(coverage_report.packages(path), [("a", 1, 2), ("b", 2, 2)])
+            self.assertEqual(coverage_report.packages(path), [("a", 1, 2), ("b", 2, 3)])
+
+    def test_rows_add_up_to_the_total_with_repeated_and_method_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "coverage.xml"
+            path.write_text(
+                '<coverage lines-valid="3" lines-covered="2"><packages><package name="p"><classes>'
+                '<class filename="p.go"><methods><method name="f"><lines><line number="2" hits="1"/></lines>'
+                '</method></methods><lines><line number="1" hits="0"/><line number="1" hits="1"/>'
+                '<line number="2" hits="1"/></lines></class></classes></package></packages></coverage>')
+            (_, covered, measured), = coverage_report.packages(path)
+            self.assertEqual(coverage_report.as_percent(covered, measured), coverage_report.total(path)[0])
 
     def test_table_is_capped(self):
         rows = [(f"p{i}", 1, 2) for i in range(25)]
@@ -111,6 +141,11 @@ class Packages(unittest.TestCase):
         self.assertIn("| `app` |", table)
         self.assertIn("| `app.api` |", table)
         self.assertIn("| `app.api` |", coverage_report.package_table([("app.api", 1, 2)]))
+        table = coverage_report.package_table([("example.com/mod/v1.2", 1, 2), ("example.com/mod/v1.3", 1, 2)])
+        self.assertIn("| `v1.2` |", table)
+
+    def test_pipe_in_a_package_name_does_not_split_the_row(self):
+        self.assertIn("| `a\\|b` |", coverage_report.package_table([("a|b", 1, 2)]))
 
 
 class Total(unittest.TestCase):
@@ -138,6 +173,10 @@ class Cap(unittest.TestCase):
         capped = coverage_report.cap("line\n" * 100, 52)
         self.assertTrue(capped.startswith("line\n" * 10 + "\n_Report truncated"))
         self.assertLess(len(capped), 200)
+
+    def test_cut_inside_details_closes_it_before_the_note(self):
+        capped = coverage_report.cap("head\n<details><summary>s</summary>\n" + "| row |\n" * 100 + "</details>\n", 120)
+        self.assertIn("</details>\n\n_Report truncated", capped)
 
 
 if __name__ == "__main__":

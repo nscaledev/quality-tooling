@@ -52,6 +52,13 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    - name: Check the mode
+      if: ${{ inputs.mode != 'report' && inputs.mode != 'comment' }}
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+      run: echo "::error::mode must be report or comment, not '${MODE}'; the action did nothing."
+
     - name: Install diff-cover
       if: ${{ inputs.mode == 'report' }}
       continue-on-error: true
@@ -89,15 +96,15 @@ runs:
           echo "::warning::No compare-branch and no pull request base branch, so changed lines are not measured."
         elif [ ! -x "$diff_cover" ]; then
           echo "::warning::diff-cover is not installed; see the install step."
-        elif "$diff_cover" "$COVERAGE_XML" --compare-branch="$compare" --format "json:$out/diff-cover.json" > /dev/null; then
+        elif "$diff_cover" "$COVERAGE_XML" --compare-branch="$compare" --ignore-staged --ignore-unstaged --format "json:$out/diff-cover.json" > /dev/null; then
           diff_json="$out/diff-cover.json"
         else
           echo "::warning::diff-cover failed, so changed lines are not measured."
         fi
         python3 "$ACTION_PATH/coverage_report.py" report \
-          --xml "$COVERAGE_XML" --diff-json "$diff_json" --output "$out/coverage-report.md" \
-          --title "$TITLE" --marker "$MARKER" --head-sha "$HEAD_SHA" --run-url "$RUN_URL" \
-          --measured-path "$MEASURED_PATH" --footer "$FOOTER"
+          --xml="$COVERAGE_XML" --diff-json="$diff_json" --output="$out/coverage-report.md" \
+          --title="$TITLE" --marker="$MARKER" --head-sha="$HEAD_SHA" --run-url="$RUN_URL" \
+          --measured-path="$MEASURED_PATH" --footer="$FOOTER"
         if [ -f "$out/coverage-report.md" ]; then
           cat "$out/coverage-report.md" >> "$GITHUB_STEP_SUMMARY"
           echo "report-path=$out/coverage-report.md" >> "$GITHUB_OUTPUT"

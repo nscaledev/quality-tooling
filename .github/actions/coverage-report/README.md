@@ -5,7 +5,7 @@ Turn a Cobertura coverage XML file into a short coverage report for a pull reque
 The report shows:
 
 - the total coverage in the XML file, lines and branches when it measures branches;
-- the coverage of the lines the pull request changes, from [diff-cover](https://github.com/Bachmann1234/diff_cover), or a plain "n/a" when it changes no measured lines;
+- the coverage of the lines the pull request changes, from [diff-cover](https://github.com/Bachmann1234/diff_cover), or a plain "n/a" when no changed line appears in the coverage report. Only committed changes count: uncommitted edits made by earlier steps in the job are ignored;
 - the uncovered changed lines per file, folded into ranges such as `12-15, 40`;
 - line coverage per package, lowest first, in a collapsed table: the 20 lowest, without the prefix every package name shares, such as a Go module path.
 
@@ -16,7 +16,7 @@ The report shows:
 For 1a2b3c4 ([CI run](https://github.com/OWNER/REPO/actions/runs/1)).
 
 - Total coverage of `src/app`, lines and branches: **91.2%**
-- Changed-line coverage: **50%** (5 of 10 lines)
+- Changed-line coverage: **50.0%** (5 of 10 lines)
 
 Uncovered changed lines:
 
@@ -33,7 +33,7 @@ Uncovered changed lines:
 </details>
 ```
 
-The action is report-only. It never fails the job: every step continues on error, and a missing or unreadable coverage file only skips the report. It sends nothing outside GitHub. Producing the coverage XML stays with the caller; convert other formats to Cobertura first, for example a Go profile with `gocover-cobertura`.
+The action is report-only. It never fails the job: every step continues on error, and a missing or unreadable coverage file only skips the report. It sends nothing outside GitHub; it only downloads diff-cover from PyPI. Producing the coverage XML stays with the caller; convert other formats to Cobertura first. For a Go profile use [`boumenot/gocover-cobertura`](https://github.com/boumenot/gocover-cobertura), which merges the lines that a profile from `-coverpkg` lists more than once; with a converter that does not, the total and the package table count those lines as listed, while diff-cover treats such a line as uncovered if any copy was missed.
 
 ## Two modes, two jobs
 
@@ -80,7 +80,7 @@ jobs:
     permissions:
       pull-requests: write
     concurrency:
-      group: coverage-comment-${{ github.event.pull_request.number }}
+      group: ${{ github.workflow }}-coverage-comment-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     steps:
       - uses: nscaledev/quality-tooling/.github/actions/coverage-report@main
@@ -94,9 +94,9 @@ The job-level `if` on `coverage-comment` only saves starting a runner; the actio
 
 Keep `continue-on-error` and `timeout-minutes` on both `uses:` steps. Every step inside the action already continues on error, but a composite action cannot set a time limit on its own steps, so a stuck package download or GitHub API call would otherwise hold the job until the job's own time limit and fail it.
 
-The `concurrency` group lets only one comment job per pull request run at a time, so two quick pushes cannot both create a comment.
+The `concurrency` group lets only one comment job per workflow and pull request run at a time, so two quick pushes cannot both create a comment. If one workflow posts more than one report, add the report's name to the group as well, or the comment jobs cancel each other.
 
-With a shallow checkout that has only the merge commit, set `compare-branch: HEAD^1` instead of fetching the full history.
+Instead of fetching the full history, you can check out with `fetch-depth: 2` and set `compare-branch: HEAD^1`: on a pull request the checkout is the merge commit, and its first parent is the base branch. With `fetch-depth: 1`, `HEAD^1` does not exist and changed lines are not measured.
 
 ## Inputs
 
@@ -121,10 +121,10 @@ With a shallow checkout that has only the merge commit, set `compare-branch: HEA
 ## Troubleshooting
 
 - **"Changed-line coverage: unavailable"**: diff-cover did not run. The job log says why: usually the base branch is missing from a shallow checkout (`fetch-depth: 0`), or the runner's Python is older than 3.11.
-- **Every changed line is uncovered, or none is measured**: the file paths in the XML do not match the repository paths. Make the coverage tool write paths relative to the repository root, or the `<sources>` element point at it.
+- **Every changed line is uncovered, or "no changed line appears in the coverage report" although the PR changes measured code**: the file paths in the XML do not match the repository paths. Make the coverage tool write paths relative to the repository root, or the `<sources>` element point at it.
 - **A new comment on every push**: `marker` differs between the two modes, or `github-token` is not the job token.
 - **"The downloaded report does not start with this marker"**: two reports share one `artifact-name`. Give each report its own `marker` and `artifact-name`.
-- **The comment shows an older commit**: no report was written for the latest push, for example because the tests stopped before writing the XML, so the earlier comment stays. Its "For <sha>" line says which commit it describes. A run for an older push that finishes after a newer one leaves the comment alone.
+- **The comment shows an older commit**: no report was written for the latest push, for example because the tests stopped before writing the XML, so the earlier comment stays. Its "For <sha>" line says which commit it describes. A run for an older push that finishes after a newer one leaves the comment alone, even when the newer push starts no run of its own (a `paths:` filter or `[skip ci]`); the comment then stays on an earlier commit, or a new pull request gets none until the next push that runs the workflow.
 
 ## diff-cover
 
