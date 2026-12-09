@@ -318,3 +318,97 @@ class TestCheckCompleteness:
         assert read_outputs(outputs_file) == {"complete": "false"}
         assert "could not be read or parsed" in out
         assert "stay in progress" not in out
+
+
+class TestPassingStatus:
+    @pytest.mark.parametrize(
+        ("executions", "status"),
+        [
+            pytest.param({"total": 3, "passed": 3}, "PASSED", id="all-passed"),
+            pytest.param({"total": 4, "passed": 3, "skipped": 1}, "PASSED", id="passes-and-skips"),
+            pytest.param({"total": 4, "passed": 3, "failed": 1}, None, id="a-failure"),
+            pytest.param({"total": 4, "passed": 3, "interrupted": 1}, None, id="an-interruption"),
+            pytest.param({"total": 2, "skipped": 2}, None, id="all-skipped"),
+            pytest.param({}, None, id="no-tests"),
+        ],
+    )
+    def test_passed_only_when_something_passed_and_nothing_failed(self, executions: dict[str, int], status: str | None) -> None:
+        """Given a launch's counts, PASSED needs at least one pass and no failed or interrupted test."""
+        # Act
+        chosen = rp.passing_status(executions)
+
+        # Assert
+        assert chosen == status
+
+
+class TestChooseStatus:
+    @staticmethod
+    def script_the_reads(monkeypatch: pytest.MonkeyPatch, answers: list[dict[str, Any] | Exception]) -> list[float]:
+        """Replace the launch read and the sleep, and return the sleeps made."""
+        remaining = iter(answers)
+        sleeps: list[float] = []
+
+        def read(*args: object) -> dict[str, Any]:
+            answer = next(remaining)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        monkeypatch.setattr(rp, "request_json", read)
+        monkeypatch.setattr(rp, "time", SimpleNamespace(sleep=sleeps.append))
+        return sleeps
+
+    @staticmethod
+    def launch(**executions: int) -> dict[str, Any]:
+        return {"statistics": {"executions": executions}}
+
+    def test_waits_for_two_identical_reads(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Given counts that change once, then hold, the status comes from the settled counts, pausing after each read until they do."""
+        # Arrange
+        sleeps = self.script_the_reads(
+            monkeypatch, [self.launch(passed=3), self.launch(passed=3, skipped=1), self.launch(passed=3, skipped=1)]
+        )
+
+        # Act
+        choice = rp.choose_status("http://x", "key")
+
+        # Assert
+        assert choice == rp.StatusChoice("PASSED", "")
+        assert sleeps == [rp.SETTLE_SECONDS, rp.SETTLE_SECONDS]
+
+    def test_a_failure_that_arrives_late_prevents_passed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Given a failure counted only on the second read, the settled counts hold it and no status is forced."""
+        # Arrange
+        self.script_the_reads(monkeypatch, [self.launch(passed=3), self.launch(passed=3, failed=1), self.launch(passed=3, failed=1)])
+
+        # Act
+        choice = rp.choose_status("http://x", "key")
+
+        # Assert
+        assert choice == rp.StatusChoice(None, "")
+
+    def test_counts_that_never_settle_give_no_status(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Given counts that change on every read, it gives up after the allowed reads and says why."""
+        # Arrange
+        sleeps = self.script_the_reads(monkeypatch, [self.launch(passed=n) for n in range(1, rp.SETTLE_READS + 1)])
+
+        # Act
+        choice = rp.choose_status("http://x", "key")
+
+        # Assert
+        assert choice.status is None
+        assert "still changing" in choice.problem
+        assert len(sleeps) == rp.SETTLE_READS - 1
+
+    def test_a_failed_read_gives_no_status_and_names_the_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Given ReportPortal refusing the read, no status is chosen and the problem carries the HTTP status."""
+        # Arrange
+        error = urllib.error.HTTPError("http://x", 503, "Unavailable", email.message.Message(), None)
+        self.script_the_reads(monkeypatch, [error])
+
+        # Act
+        choice = rp.choose_status("http://x", "key")
+
+        # Assert
+        assert choice.status is None
+        assert "HTTP 503" in choice.problem

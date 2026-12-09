@@ -26,7 +26,7 @@ def test_the_manifest_parses_and_declares_the_completeness_interface(manifest: d
     inputs, outputs = set(manifest["inputs"]), set(manifest["outputs"])
 
     # Assert
-    assert {"junit-paths", "completeness-timeout"} <= inputs
+    assert {"junit-paths", "completeness-timeout", "skips-fail-launch"} <= inputs
     assert {"complete", "reported-items", "expected-items"} <= outputs
 
 
@@ -49,3 +49,13 @@ def test_the_manifest_and_the_script_agree_on_the_default_timeout(manifest: dict
 
     # Assert
     assert declared == rp.completeness_timeout("")
+
+
+def test_the_finish_step_passes_the_skips_setting_to_the_script(manifest: dict[str, Any]) -> None:
+    """Given the finish step, it hands skips-fail-launch to the script as the variable the script reads."""
+    # Act
+    finish_env = next(step["env"] for step in manifest["runs"]["steps"] if step.get("id") == "finish")
+
+    # Assert
+    assert finish_env["INPUT_SKIPS_FAIL_LAUNCH"] == "${{ inputs.skips-fail-launch }}"
+    assert manifest["inputs"]["skips-fail-launch"]["default"] == "true"

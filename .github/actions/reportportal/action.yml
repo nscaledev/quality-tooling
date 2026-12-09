@@ -77,6 +77,10 @@ inputs:
     description: 'Seconds the finish step waits for the launch to reach the expected test count before reporting it incomplete.'
     required: false
     default: '180'
+  skips-fail-launch:
+    description: 'ReportPortal marks a launch FAILED when any test was skipped, even if none failed. Set to "false" to finish a launch with passed tests and no failed or interrupted ones as PASSED. Any other launch is left to ReportPortal.'
+    required: false
+    default: 'true'
 
 outputs:
   ready:
@@ -180,4 +184,5 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         INPUT_JUNIT_PATHS: ${{ inputs.junit-paths }}
         INPUT_COMPLETENESS_TIMEOUT: ${{ inputs.completeness-timeout }}
+        INPUT_SKIPS_FAIL_LAUNCH: ${{ inputs.skips-fail-launch }}
       run: python3 "$ACTION_PATH/scripts/reportportal.py" finish
