@@ -12,7 +12,7 @@ inputs:
     required: false
     default: 'true'
   mode:
-    description: '"start" opens the tunnel and starts the launch. "finish" ends it; call it last with if: always().'
+    description: '"start" opens the tunnel and starts the launch. "finish" ends it; call it last with if: always(). "import" opens a tunnel and replays the JUnit files in junit-paths into the launch in launch-uuid, for a run too long to hold a tunnel.'
     required: false
     default: 'start'
   project:
@@ -69,8 +69,12 @@ inputs:
     description: 'Diagnostics port of the tunnel process. The default differs from the Grafana tunnel (57263) so both can run in one job.'
     required: false
     default: '57264'
+  launch-uuid:
+    description: 'With mode import, the launch to add the replayed tests to, normally the launch-uuid output of the start step. A finished launch is reopened in rerun mode, so the finish step can run before the replay, and the replay finishes it again with a status that counts the tests it already held.'
+    required: false
+    default: ''
   junit-paths:
-    description: 'Space-separated glob patterns of the JUnit files the job wrote, relative to the workspace of the job, not to the working-directory input. When set, the finish step compares their test count with the launch and sets the complete output.'
+    description: 'Space-separated glob patterns of the JUnit files the job wrote, relative to the workspace of the job, not to the working-directory input. With mode finish, the step compares their test count with the launch and sets the complete output. With mode import, these are the files that are replayed.'
     required: false
     default: ''
   completeness-timeout:
@@ -100,6 +104,9 @@ outputs:
   expected-items:
     description: 'Tests counted in the JUnit files.'
     value: ${{ steps.finish.outputs.expected-items }}
+  imported:
+    description: '"true" when mode import replayed the JUnit files into the launch, "false" when it could not, including when no test cases were found. Empty in other modes.'
+    value: ${{ steps.import.outputs.imported }}
 
 runs:
   using: 'composite'
@@ -119,7 +126,7 @@ runs:
 
     - name: Install Teleport clients for the ReportPortal tunnel
       id: teleport-setup
-      if: ${{ inputs.mode == 'start' && steps.prepare.outputs.active == 'true' }}
+      if: ${{ (inputs.mode == 'start' || inputs.mode == 'import') && steps.prepare.outputs.active == 'true' }}
       continue-on-error: true
       uses: teleport-actions/setup@a820ebbf1bc1a496efca348ad21042d6e8df73a6
       with:
@@ -128,7 +135,7 @@ runs:
 
     - name: Open ReportPortal app tunnel
       id: tunnel
-      if: ${{ inputs.mode == 'start' && steps.prepare.outputs.active == 'true' && steps.teleport-setup.outcome != 'failure' }}
+      if: ${{ (inputs.mode == 'start' || inputs.mode == 'import') && steps.prepare.outputs.active == 'true' && steps.teleport-setup.outcome != 'failure' }}
       continue-on-error: true
       uses: teleport-actions/application-tunnel@bb7a8fbfb67b85d26013554f10d71dd032c1c764
       with:
@@ -144,7 +151,7 @@ runs:
     - name: Wait for ReportPortal through the tunnel
       id: wait
       # Only probe the port once our own tunnel is up, so another listener on it never receives the key.
-      if: ${{ inputs.mode == 'start' && steps.teleport-setup.outcome == 'success' && steps.tunnel.outcome == 'success' }}
+      if: ${{ (inputs.mode == 'start' || inputs.mode == 'import') && steps.teleport-setup.outcome == 'success' && steps.tunnel.outcome == 'success' }}
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -181,3 +188,16 @@ runs:
         INPUT_JUNIT_PATHS: ${{ inputs.junit-paths }}
         INPUT_COMPLETENESS_TIMEOUT: ${{ inputs.completeness-timeout }}
       run: python3 "$ACTION_PATH/scripts/reportportal.py" finish
+
+    - name: Replay the JUnit files into a ReportPortal launch
+      id: import
+      if: ${{ inputs.mode == 'import' && inputs.launch-uuid != '' && inputs.junit-paths != '' && steps.wait.outputs.ready == 'true' }}
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ENDPOINT: ${{ steps.wait.outputs.endpoint }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_JUNIT_PATHS: ${{ inputs.junit-paths }}
+        INPUT_LAUNCH_UUID: ${{ inputs.launch-uuid }}
+      run: python3 "$ACTION_PATH/scripts/reportportal.py" import

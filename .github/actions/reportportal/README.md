@@ -37,14 +37,37 @@ Every pytest step after the start step inherits these options, so each needs the
 
 Leave `launch` empty to only open the tunnel, for example for a Go or Playwright upload step of your own.
 
+### Replaying a run that is too long for the tunnel
+
+The tunnel lasts as long as its Teleport session, 45 minutes, and the pytest plugin cannot reconnect, so a longer step cannot report live. Run it without the plugin reporting, then call the action again after it with `mode: import` and the start step's `launch-uuid`:
+
+```yaml
+- name: Replay the hardware results into ReportPortal
+  if: ${{ !cancelled() && steps.reportportal.outputs.ready == 'true' }}
+  uses: nscaledev/quality-tooling/.github/actions/reportportal@<sha>
+  with:
+    mode: import
+    project: my-project
+    launch-uuid: ${{ steps.reportportal.outputs.launch-uuid }}
+    junit-paths: tests/reports/hardware.xml
+    api-key: ${{ secrets.REPORTPORTAL_API_KEY }}
+    tunnel-port: "18889" # the first tunnel may still hold its port
+    diag-port: "57265"
+```
+
+The step opens a fresh tunnel and adds each test in the JUnit files to the launch through the REST API: its status, real duration, and failure or skip text as a log. A launch takes its status when it is finished and a plain second finish does not change it, so the step first reopens the launch in ReportPortal's rerun mode, which keeps its tests, then finishes it again with a status that counts all of them. The finish step can therefore run before the replay.
+
+Tests are laid out one after another, ending when the step runs, so durations are right and start times are approximate. Tests that ran in parallel are laid out in sequence and look longer than they were. A skipped test is recorded as skipped with no defect, and a launch with a failure is `FAILED`. If the replay fails partway, the launch is finished with the tests that arrived, and `imported` is `false`. The step does not use ReportPortal's JUnit import plugin, whose version has to match the server's.
+
 ## Inputs
 
 | Input | Required | Default | Description |
 |---|---|---|---|
 | `enabled` | no | `true` | Anything other than `true` switches reporting off without removing the step. Without an API key the action does nothing anyway. |
-| `mode` | no | `start` | `start` opens the tunnel and starts the launch. `finish` ends it; call it last with `if: always()`. |
+| `mode` | no | `start` | `start` opens the tunnel and starts the launch. `finish` ends it; call it last with `if: always()`. `import` opens a tunnel and replays the JUnit files in `junit-paths` into the launch in `launch-uuid`. |
 | `project` | yes | | ReportPortal project, one per domain. |
 | `launch` | no | | Launch name, for example `e2e-dev`. Empty opens the tunnel only. |
+| `launch-uuid` | no | | With `import`, the launch to add the tests to, normally the start step's `launch-uuid` output. It may already be finished. |
 | `attributes` | no | | Extra launch attributes, space-separated `key:value`. Values cannot contain spaces. |
 | `description` | no | | Launch description. |
 | `api-key` | yes | | API key of the CI user. Exported to later steps as `RP_API_KEY`. |
@@ -57,7 +80,7 @@ Leave `launch` empty to only open the tunnel, for example for a Go or Playwright
 | `tunnel-port` | no | `18888` | Local port for the tunnel. |
 | `health-path` | no | `/health` | Path that answers 200 when the app is reachable. |
 | `diag-port` | no | `57264` | Diagnostics port of the tunnel process. Differs from the Grafana tunnel's 57263 so both can run in one job. |
-| `junit-paths` | no | | Space-separated glob patterns of the JUnit files the job wrote, relative to the job's workspace and not to the `working-directory` input. In `finish` mode the action counts their test cases, compares the count with the launch and sets `complete`. Empty skips the check. |
+| `junit-paths` | no | | Space-separated glob patterns of the JUnit files the job wrote, relative to the job's workspace and not to the `working-directory` input. In `finish` mode the action counts their test cases, compares the count with the launch and sets `complete`; empty skips the check. In `import` mode these are the files that are replayed. |
 | `completeness-timeout` | no | `180` | Seconds the finish step waits for the launch to reach the expected count, a finite number of zero or more. It stops as soon as the count is reached, so a complete run pays nothing, and a launch that never reaches it makes the step wait the full timeout. ReportPortal processes results asynchronously, so the total can trail the end of the run. |
 
 ## Outputs
@@ -71,6 +94,7 @@ Leave `launch` empty to only open the tunnel, for example for a Go or Playwright
 | `complete` | `true` when the launch holds at least as many tests as the JUnit files, `false` when it holds fewer or could not be checked (the launch could not be closed or read, no JUnit test cases were found, or a JUnit file could not be read). Empty only when `junit-paths` is unset, `mode` is not `finish`, or no launch was started. |
 | `reported-items` | Tests the launch held when checked. Empty when it could not be read. |
 | `expected-items` | Test cases counted in the JUnit files. |
+| `imported` | With `import`: `true` when the files were replayed into the launch, `false` when they could not be, including when they held no test cases. Empty in other modes. |
 
 ## Conventions
 
