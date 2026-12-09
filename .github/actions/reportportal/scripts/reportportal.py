@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one step of the ReportPortal action.
 
-The action calls this script once per step: prepare, wait, start or finish. Every step exits
+The action calls this script once per step: prepare, wait, start, finish or import. Every step exits
 zero. When something goes wrong it prints a workflow warning and leaves its outputs unset, which
 the action treats as reporting being off, so a ReportPortal problem never fails the job.
 """
@@ -9,6 +9,7 @@ the action treats as reporting being off, so a ReportPortal problem never fails 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import json
 import math
@@ -23,7 +24,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -84,9 +85,14 @@ def export_env(variables: Mapping[str, str]) -> None:
 # ReportPortal and the tunnel
 
 
+def to_iso(moment: datetime) -> str:
+    """Return the moment as an ISO 8601 UTC string with milliseconds."""
+    return moment.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def now_iso() -> str:
     """Return the current UTC time as an ISO 8601 string with milliseconds."""
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return to_iso(datetime.now(timezone.utc))
 
 
 def tunnel_answers(port: str, health_path: str, timeout: float) -> bool:
@@ -479,7 +485,230 @@ def finish() -> None:
         check_completeness(patterns)
 
 
-STEPS: dict[str, Callable[[], None]] = {"prepare": prepare, "wait": wait, "start": start, "finish": finish}
+class JunitResult(NamedTuple):
+    """One test execution read from a JUnit file."""
+
+    suite: str  # the JUnit class name, which for pytest is the dotted module path
+    name: str
+    status: str  # a ReportPortal item status: PASSED, FAILED or SKIPPED
+    seconds: float
+    detail: str  # the failure or skip message and text, empty for a pass
+
+
+STATUS_RANK = {"PASSED": 0, "SKIPPED": 1, "FAILED": 2}
+
+
+def junit_status(case: ET.Element) -> tuple[str, str]:
+    """Map a JUnit test case to a ReportPortal status and the text that explains it.
+
+    Args:
+        case: A testcase element.
+
+    Returns:
+        The status and the failure, error or skip message with its text, empty for a pass.
+    """
+    for tag, status in (("failure", "FAILED"), ("error", "FAILED"), ("skipped", "SKIPPED")):
+        child = case.find(tag)
+        if child is not None:
+            return status, "\n".join(part for part in (child.get("message"), child.text) if part)
+    return "PASSED", ""
+
+
+def read_junit(patterns: str) -> list[JunitResult]:
+    """Read the test executions from the JUnit files matching the space-separated glob patterns.
+
+    Counts executions the way expected_items does: within a file, test cases with the same class and name
+    are one execution, which takes the worst status of the cases and their summed time, since pytest writes
+    a separate test case for a failing setup or teardown next to the test itself. A file matched twice is
+    read once.
+
+    Args:
+        patterns: Space-separated glob patterns, relative to the working directory or absolute.
+
+    Returns:
+        The executions in file and document order.
+
+    Raises:
+        xml.etree.ElementTree.ParseError: A matched file is not valid XML.
+        OSError: A matched path cannot be read, for example a directory.
+    """
+    paths = sorted({os.path.realpath(path) for pattern in shlex.split(patterns) for path in glob.glob(pattern, recursive=True)})
+    results: list[JunitResult] = []
+    for path in paths:
+        merged: dict[tuple[str, str], JunitResult] = {}
+        for case in ET.parse(path).getroot().iter("testcase"):  # noqa: S314 - the job's own test results
+            status, detail = junit_status(case)
+            key = (case.get("classname") or "", case.get("name") or "")
+            result = JunitResult(*key, status, float(case.get("time") or 0), detail)
+            previous = merged.get(key)
+            if previous is not None:
+                worst = max(previous, result, key=lambda candidate: STATUS_RANK[candidate.status])
+                result = worst._replace(seconds=previous.seconds + result.seconds)
+            merged[key] = result
+        results.extend(merged.values())
+    return results
+
+
+class Server(NamedTuple):
+    """A ReportPortal project reachable through the tunnel."""
+
+    endpoint: str
+    project: str
+    api_key: str
+
+    def request(self, method: str, path: str, body: Mapping[str, Any] | None = None, version: str = "v2") -> dict[str, Any]:
+        """Send a request to the project's API. The item and launch writes live in v2, reads in v1."""
+        return request_json(method, f"{self.endpoint}/api/{version}/{self.project}{path}", self.api_key, body)
+
+
+class OpenLaunch(NamedTuple):
+    """A launch ready to take replayed tests."""
+
+    uuid: str
+    start: datetime  # the earliest a replayed test may start
+    failed: int  # failed tests it already held
+    passed: int  # passed tests it already held
+
+
+def epoch_millis(moment: datetime) -> int:
+    """Return the moment as the milliseconds since the epoch that ReportPortal's item API takes."""
+    return int(moment.timestamp() * 1000)
+
+
+def launch_status(results: list[JunitResult], earlier_failed: int = 0, earlier_passed: int = 0) -> str | None:
+    """Choose the launch status for imported results.
+
+    A skipped test does not fail a launch, as with the launch-status choice on a live run.
+
+    Args:
+        results: The replayed test executions.
+        earlier_failed: Failed tests the launch already held before the replay.
+        earlier_passed: Passed tests the launch already held before the replay.
+
+    Returns:
+        FAILED when any test failed, PASSED when some passed and none failed, otherwise None so
+        ReportPortal chooses, as it does for a launch of only skipped tests.
+    """
+    statuses = {result.status for result in results}
+    if earlier_failed or "FAILED" in statuses:
+        return "FAILED"
+    return "PASSED" if earlier_passed or "PASSED" in statuses else None
+
+
+def reopen_launch(server: Server, launch_uuid: str, earliest_start: datetime) -> OpenLaunch:
+    """Reopen a launch in rerun mode so replayed tests can join it.
+
+    A finished launch keeps the status it was given, and a second finish does not change it. Rerun mode
+    keeps the launch's tests and puts it back in progress, so finishing it again recomputes the status.
+
+    Args:
+        server: The ReportPortal project.
+        launch_uuid: The launch to reopen, finished or not.
+        earliest_start: When the first replayed test would start if the launch were old enough.
+
+    Returns:
+        The launch, with the earliest start a replayed test may have.
+    """
+    held = server.request("GET", f"/launch/uuid/{launch_uuid}", version="v1")
+    executions = (held.get("statistics") or {}).get("executions") or {}
+    # ReportPortal reports the start of a launch it is asked for by uuid in epoch milliseconds.
+    started = datetime.fromtimestamp(int(held["startTime"]) / 1000, tz=timezone.utc)
+    reopen = {"name": held["name"], "startTime": to_iso(started), "mode": "DEFAULT", "rerun": True, "rerunOf": launch_uuid}
+    uuid = str(server.request("POST", "/launch", reopen)["id"])
+    # A test that starts before its launch is dropped, which a parallel run can cause because its test times add up to more than the elapsed time.
+    return OpenLaunch(uuid, max(earliest_start, started), int(executions.get("failed") or 0), int(executions.get("passed") or 0))
+
+
+def replay_result(server: Server, launch_uuid: str, suites: dict[str, str], result: JunitResult, start: datetime) -> datetime:
+    """Send one test, with its suite when new and its failure or skip text, and return when it ended.
+
+    Args:
+        server: The ReportPortal project.
+        launch_uuid: The launch the test belongs to.
+        suites: The suite item uuids made so far by suite name, which this adds to.
+        result: The test to send.
+        start: When the test started.
+
+    Returns:
+        When the test ended.
+    """
+    if result.suite not in suites:
+        suite = {"name": result.suite, "type": "SUITE", "launchUuid": launch_uuid, "startTime": epoch_millis(start)}
+        suites[result.suite] = str(server.request("POST", "/item", suite)["id"])
+    end = start + timedelta(seconds=result.seconds)
+    step = {"name": f"{result.suite}::{result.name}", "type": "STEP", "launchUuid": launch_uuid, "startTime": epoch_millis(start), "hasStats": True}
+    item = str(server.request("POST", f"/item/{suites[result.suite]}", step)["id"])
+    if result.detail:
+        level = "ERROR" if result.status == "FAILED" else "WARN"
+        log = {"itemUuid": item, "launchUuid": launch_uuid, "time": epoch_millis(end), "level": level, "message": result.detail}
+        server.request("POST", "/log/entry", log)
+    finish: dict[str, Any] = {"launchUuid": launch_uuid, "endTime": epoch_millis(end), "status": result.status}
+    if result.status == "SKIPPED":
+        finish["issue"] = {"issueType": "NOT_ISSUE"}  # a skip is not a defect to investigate
+    server.request("PUT", f"/item/{item}", finish)
+    return end
+
+
+def finish_launch(server: Server, launch_uuid: str, end: datetime, status: str | None) -> None:
+    """Finish a launch, with the given status or the one ReportPortal derives when it is None."""
+    body: dict[str, Any] = {"endTime": to_iso(end)}
+    if status is not None:
+        body["status"] = status
+    server.request("PUT", f"/launch/{launch_uuid}/finish", body)
+
+
+def import_results(server: Server, launch_uuid: str, results: list[JunitResult]) -> None:
+    """Replay test results into an existing ReportPortal launch through the REST API.
+
+    ReportPortal's JUnit import plugin cannot be relied on, and a live run cannot hold a Teleport tunnel
+    for hours, so a long run is replayed after it ends from the JUnit file. Tests are laid out one after
+    another, ending when the replay runs, so the launch carries the real durations and approximate start times.
+
+    Args:
+        server: The ReportPortal project.
+        launch_uuid: The launch to add the tests to, finished or not. It is finished again afterwards.
+        results: The test executions to replay.
+
+    Raises:
+        Exception: A request failed. The launch is finished with the tests that arrived first, so it is
+            never left in progress, and the failure is raised.
+    """
+    cursor = datetime.now(timezone.utc) - timedelta(seconds=sum(result.seconds for result in results))
+    opened = reopen_launch(server, launch_uuid, cursor)
+    cursor = opened.start
+    suites: dict[str, str] = {}
+    ended: dict[str, datetime] = {}
+    try:
+        for result in results:
+            cursor = ended[result.suite] = replay_result(server, opened.uuid, suites, result, cursor)
+        for suite, uuid in suites.items():
+            server.request("PUT", f"/item/{uuid}", {"launchUuid": opened.uuid, "endTime": epoch_millis(ended[suite])})
+    except Exception:
+        # A launch left in progress hides the results it already held, so close it. The failure that got us here is raised and warned.
+        with contextlib.suppress(OSError):
+            finish_launch(server, opened.uuid, cursor, None)
+        raise
+    finish_launch(server, opened.uuid, cursor, launch_status(results, opened.failed, opened.passed))
+
+
+def import_launch() -> None:
+    """Replay the job's JUnit files into the launch the start step created and record the outcome.
+
+    Sets imported to true, or to false with a warning when the files held no tests. Any other failure is
+    reported by main, which also sets imported to false.
+    """
+    env = os.environ
+    patterns = env["INPUT_JUNIT_PATHS"]
+    results = read_junit(patterns)
+    if not results:
+        warn("ReportPortal import failed", f"No test cases found in the JUnit files matching '{patterns}'.")
+        set_outputs({"imported": "false"})
+        return
+    import_results(Server(env["ENDPOINT"], env["INPUT_PROJECT"], env["INPUT_API_KEY"]), env["INPUT_LAUNCH_UUID"], results)
+    set_outputs({"imported": "true"})
+
+
+STEPS: dict[str, Callable[[], None]] = {"prepare": prepare, "wait": wait, "start": start, "finish": finish, "import": import_launch}
 
 
 def main() -> int:
@@ -490,10 +719,12 @@ def main() -> int:
     try:
         STEPS[name]()
     except Exception as error:  # noqa: BLE001 - reporting must never fail the job, so every failure ends in a warning
-        consequence = "The launch may stay in progress." if name == "finish" else "Tests run without reporting."
+        consequence = "The launch may stay in progress." if name in ("finish", "import") else "Tests run without reporting."
         warn(f"ReportPortal {name} failed", f"{type(error).__name__}: {error}. {consequence}")
         if name == "finish" and os.environ.get("INPUT_JUNIT_PATHS"):
             set_outputs({"complete": "false"})  # an empty output would read as "nothing went wrong"
+        if name == "import":
+            set_outputs({"imported": "false"})
     return 0
 
 
