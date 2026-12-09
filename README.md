@@ -132,6 +132,28 @@ Report a job's pytest runs to ReportPortal as one launch, through a Teleport tun
 
 [Full documentation](./.github/actions/reportportal/README.md)
 
+### Coverage Report
+
+Turn a Cobertura coverage XML file into a short pull request report: total coverage, changed-line coverage from a pinned diff-cover, and the uncovered changed lines per file. Writes the job summary in the test job and keeps one pull request comment up to date from a separate job. Never fails the job.
+
+**Location**: `.github/actions/coverage-report/`
+
+**Usage**:
+```yaml
+# In the test job, after the tests wrote coverage.xml (checkout with fetch-depth: 0):
+- uses: nscaledev/quality-tooling/.github/actions/coverage-report@main
+  with:
+    coverage-xml: coverage.xml
+    measured-path: src/app
+
+# In a later job with pull-requests: write:
+- uses: nscaledev/quality-tooling/.github/actions/coverage-report@main
+  with:
+    mode: comment
+```
+
+[Full documentation](./.github/actions/coverage-report/README.md)
+
 ## Adding New Actions
 
 1. Create directory: `.github/actions/{action-name}/`

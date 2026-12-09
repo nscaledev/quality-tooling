@@ -1,0 +1,168 @@
+name: 'Coverage Report'
+description: 'Turn a Cobertura coverage XML file into a short pull request coverage report, and keep one pull request comment up to date with it. Never fails the job.'
+author: 'Nscale'
+
+branding:
+  icon: 'percent'
+  color: 'blue'
+
+inputs:
+  mode:
+    description: '"report" writes the report to the job summary and uploads it as an artifact; run it in the job that measured coverage. "comment" posts it as a pull request comment; run it in a later job with pull-requests: write.'
+    required: false
+    default: 'report'
+  coverage-xml:
+    description: 'Path to the Cobertura coverage XML file. Required in report mode.'
+    required: false
+    default: ''
+  compare-branch:
+    description: 'Git ref that changed lines are measured against. Defaults to origin/<base branch> on pull requests. The checkout must hold its history (fetch-depth: 0).'
+    required: false
+    default: ''
+  measured-path:
+    description: 'Path the coverage measures, such as src/app, shown in the report. Leave empty to leave it out.'
+    required: false
+    default: ''
+  title:
+    description: 'Heading of the report.'
+    required: false
+    default: 'Unit-test coverage'
+  marker:
+    description: 'Hidden HTML comment the report starts with. The comment mode finds its earlier comment by it, so use the same value in both modes and a different one for each report on the same pull request.'
+    required: false
+    default: '<!-- coverage-report -->'
+  footer:
+    description: 'Markdown added at the end of the report, such as a note that only some test shards reported. Leave empty to leave it out.'
+    required: false
+    default: ''
+  artifact-name:
+    description: 'Name of the artifact that carries the report from the report mode to the comment mode.'
+    required: false
+    default: 'coverage-report'
+  github-token:
+    description: 'Token the comment mode posts with. It needs pull-requests: write.'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  report-path:
+    description: 'Path of the Markdown report, empty when none was written. Set in report mode.'
+    value: ${{ steps.report.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Check the mode
+      if: ${{ inputs.mode != 'report' && inputs.mode != 'comment' }}
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+      run: echo "::error::mode must be report or comment, not '${MODE}'; the action did nothing."
+
+    - name: Install diff-cover
+      if: ${{ inputs.mode == 'report' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        python3 -m venv "$RUNNER_TEMP/coverage-report-venv"
+        "$RUNNER_TEMP/coverage-report-venv/bin/pip" install --quiet --disable-pip-version-check \
+          --require-hashes --only-binary :all: -r "$ACTION_PATH/requirements.txt"
+
+    - name: Write the coverage report
+      id: report
+      if: ${{ inputs.mode == 'report' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        COVERAGE_XML: ${{ inputs.coverage-xml }}
+        COMPARE_BRANCH: ${{ inputs.compare-branch }}
+        MEASURED_PATH: ${{ inputs.measured-path }}
+        TITLE: ${{ inputs.title }}
+        MARKER: ${{ inputs.marker }}
+        FOOTER: ${{ inputs.footer }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        out="$RUNNER_TEMP/coverage-report"
+        mkdir -p "$out"
+        rm -f "$out/coverage-report.md" "$out/diff-cover.json"
+        compare="${COMPARE_BRANCH:-${GITHUB_BASE_REF:+origin/$GITHUB_BASE_REF}}"
+        diff_cover="$RUNNER_TEMP/coverage-report-venv/bin/diff-cover"
+        diff_json=""
+        if [ -z "$compare" ]; then
+          echo "::warning::No compare-branch and no pull request base branch, so changed lines are not measured."
+        elif [ ! -x "$diff_cover" ]; then
+          echo "::warning::diff-cover is not installed; see the install step."
+        elif "$diff_cover" "$COVERAGE_XML" --compare-branch="$compare" --ignore-staged --ignore-unstaged --format "json:$out/diff-cover.json" > /dev/null; then
+          diff_json="$out/diff-cover.json"
+        else
+          echo "::warning::diff-cover failed, so changed lines are not measured."
+        fi
+        python3 "$ACTION_PATH/coverage_report.py" report \
+          --xml="$COVERAGE_XML" --diff-json="$diff_json" --output="$out/coverage-report.md" \
+          --title="$TITLE" --marker="$MARKER" --head-sha="$HEAD_SHA" --run-url="$RUN_URL" \
+          --measured-path="$MEASURED_PATH" --footer="$FOOTER"
+        if [ -f "$out/coverage-report.md" ]; then
+          cat "$out/coverage-report.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "report-path=$out/coverage-report.md" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Upload the coverage report
+      if: ${{ inputs.mode == 'report' && steps.report.outputs.report-path != '' }}
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.report.outputs.report-path }}
+        retention-days: 7
+        overwrite: true
+
+    # Fork and Dependabot pull requests get a read-only token, so they keep only the job summary.
+    - name: Download the coverage report
+      id: download
+      if: >-
+        ${{ inputs.mode == 'comment' && github.event.pull_request.number
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && github.event.pull_request.user.login != 'dependabot[bot]' }}
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ runner.temp }}/coverage-comment
+
+    # One comment per pull request, found by the marker the report starts with. GitHub rejects
+    # comments over 65,536 characters, so a long report is cut and points to the job summary.
+    - name: Post or update the coverage comment
+      if: ${{ steps.download.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        MARKER: ${{ inputs.marker }}
+        PR: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        dir="$RUNNER_TEMP/coverage-comment"
+        if [ "$(head -n 1 "$dir/coverage-report.md")" != "$MARKER" ]; then
+          echo "::warning::The downloaded report does not start with this marker; give each report its own marker and artifact-name."
+          exit 0
+        fi
+        # A run for an older push that finishes late must not replace the newer report.
+        current="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha)"
+        if [ "$current" != "$HEAD_SHA" ]; then
+          echo "::notice::The pull request has moved on to ${current:0:7}; leaving the comment to that run."
+          exit 0
+        fi
+        python3 "$ACTION_PATH/coverage_report.py" cap --limit 60000 "$dir/coverage-report.md" "$dir/body.md"
+        ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
+          --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith(env.MARKER))) | .id')"
+        id="${ids%%$'\n'*}"
+        if [ -n "$id" ]; then
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" -F "body=@$dir/body.md" > /dev/null
+        else
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" -F "body=@$dir/body.md" > /dev/null
+        fi

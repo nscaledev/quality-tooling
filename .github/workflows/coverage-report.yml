@@ -1,0 +1,130 @@
+name: Coverage Report Action
+
+on:
+  pull_request:
+    paths:
+      - '.github/actions/coverage-report/**'
+      - '.github/workflows/coverage-report.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/actions/coverage-report/**'
+      - '.github/workflows/coverage-report.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: formatter unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run tests
+        run: python3 -m unittest discover -s .github/actions/coverage-report/tests -v
+
+  report:
+    # Runs the action on a fixture. This pull request changes no line the fixture measures,
+    # so the report must show the total and an n/a changed-line coverage, which proves the
+    # pinned diff-cover installed and ran. A second step runs that diff-cover on a commit that
+    # does change measured lines, so a diff-cover upgrade that changes its JSON fails here.
+    name: report on a fixture
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Report coverage
+        id: coverage
+        uses: ./.github/actions/coverage-report
+        with:
+          coverage-xml: .github/actions/coverage-report/tests/fixtures/cobertura.xml
+          title: Coverage report self-test
+          marker: '<!-- coverage-report-self-test -->'
+          artifact-name: coverage-report-self-test
+
+      - name: Check the report
+        env:
+          REPORT: ${{ steps.coverage.outputs.report-path }}
+        run: |
+          cat "$REPORT"
+          grep -qx '<!-- coverage-report-self-test -->' <(head -n 1 "$REPORT")
+          grep -qF -- '- Total coverage, lines and branches: **75.0%**' "$REPORT"
+          grep -qF -- '- Changed-line coverage: n/a, no changed line appears in the coverage report.' "$REPORT"
+
+      - name: Check a changed-line figure
+        env:
+          SCRIPT: ${{ github.workspace }}/.github/actions/coverage-report/coverage_report.py
+          FIXTURE: ${{ github.workspace }}/.github/actions/coverage-report/tests/fixtures/cobertura.xml
+        run: |
+          # The fixture measures fixture.py lines 1-6 and misses line 5. The change adds lines 4-6.
+          repo="$RUNNER_TEMP/changed-lines"
+          git init -q -b main "$repo"
+          cd "$repo"
+          git config user.name self-test
+          git config user.email self-test@example.invalid
+          printf 'line = %s\n' 1 2 3 > fixture.py
+          git add fixture.py
+          git commit -qm base
+          git checkout -qb change
+          printf 'line = %s\n' 1 2 3 4 5 6 > fixture.py
+          git commit -qam change
+          cp "$FIXTURE" cobertura.xml
+          "$RUNNER_TEMP/coverage-report-venv/bin/diff-cover" cobertura.xml --compare-branch=main \
+            --ignore-staged --ignore-unstaged --format json:diff.json > /dev/null
+          python3 "$SCRIPT" report --xml=cobertura.xml --diff-json=diff.json --output=report.md \
+            --title=t --marker=m --head-sha=0000000 --run-url=u
+          cat report.md
+          grep -qF -- '- Changed-line coverage: **66.7%** (2 of 3 lines)' report.md
+          grep -qFx -- "- \`fixture.py\`: 5" report.md
+
+  comment:
+    # Posts the self-test report on this pull request, then updates the same comment on later pushes.
+    # Fork and Dependabot pull requests get a read-only token, so the action skips the comment there.
+    name: comment from the fixture report
+    needs: report
+    if: >-
+      ${{ github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: ${{ github.workflow }}-comment-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Comment coverage
+        uses: ./.github/actions/coverage-report
+        with:
+          mode: comment
+          marker: '<!-- coverage-report-self-test -->'
+          artifact-name: coverage-report-self-test
+
+      - name: Check there is exactly one coverage comment, for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          bodies="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
+            --jq '[.[] | select(.body | startswith("<!-- coverage-report-self-test -->")) | .body]')"
+          count="$(jq length <<<"$bodies")"
+          [ "$count" -eq 1 ] || { echo "::error::Expected one coverage comment, found $count"; exit 1; }
+          current="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha)"
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "::notice::The pull request has moved on to ${current:0:7}; that run checks the comment."
+            exit 0
+          fi
+          jq -e --arg sha "For ${HEAD_SHA:0:7} " '.[0] | contains($sha)' <<<"$bodies" > /dev/null \
+            || { echo "::error::The coverage comment does not name ${HEAD_SHA:0:7}"; exit 1; }
