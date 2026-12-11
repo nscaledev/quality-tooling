@@ -31,9 +31,12 @@ jobs:
     # so the report must show the total and an n/a changed-line coverage, which proves the
     # pinned diff-cover installed and ran. A second step runs that diff-cover on a commit that
     # does change measured lines, so a diff-cover upgrade that changes its JSON fails here.
+    # On main it also saves the fixture as the baseline that later pull requests compare with.
     name: report on a fixture
-    if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -48,8 +51,10 @@ jobs:
           title: Coverage report self-test
           marker: '<!-- coverage-report-self-test -->'
           artifact-name: coverage-report-self-test
+          baseline-artifact: coverage-report-self-test-baseline
 
       - name: Check the report
+        if: ${{ github.event_name == 'pull_request' }}
         env:
           REPORT: ${{ steps.coverage.outputs.report-path }}
         run: |
@@ -59,6 +64,7 @@ jobs:
           grep -qF -- '- Changed-line coverage: n/a, no changed line appears in the coverage report.' "$REPORT"
 
       - name: Check a changed-line figure
+        if: ${{ github.event_name == 'pull_request' }}
         env:
           SCRIPT: ${{ github.workspace }}/.github/actions/coverage-report/coverage_report.py
           FIXTURE: ${{ github.workspace }}/.github/actions/coverage-report/tests/fixtures/cobertura.xml

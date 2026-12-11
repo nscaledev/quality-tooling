@@ -27,7 +27,7 @@ def spans(numbers):
 def total(xml_path):
     """Total coverage from the Cobertura root, with branches when the file measures any.
 
-    Returns (percent text, what was measured), or None when the file measures nothing.
+    Returns (percent text, what was measured, covered fraction), or None when the file measures nothing.
     Lines and branches are counted together, as coverage.py's own total does.
     """
     root = ET.parse(xml_path).getroot()
@@ -40,7 +40,7 @@ def total(xml_path):
     if measured == 0:
         return None
     covered = count("lines-covered") + count("branches-covered")
-    return as_percent(covered, measured), "lines and branches" if branches else "lines"
+    return as_percent(covered, measured), "lines and branches" if branches else "lines", covered / measured
 
 
 def as_percent(covered, measured):
@@ -68,13 +68,26 @@ def packages(xml_path):
     return sorted(((n, c, m) for n, (c, m) in counts.items()), key=lambda p: (p[1] / p[2], p[0]))
 
 
+def change(now, before):
+    """Percentage-point change between two covered fractions: "+0.4", "-1.2", "0.0", or "-<0.1" for a change too small to round."""
+    points = round(100 * (now - before), 1)
+    if points:
+        return f"{points:+.1f}"
+    if now == before:
+        return "0.0"
+    return "+<0.1" if now > before else "-<0.1"
+
+
 def code(text):
     """A Markdown code span that a backtick in the text cannot end early."""
     return "`" + text.replace("`", "'") + "`"
 
 
-def package_table(rows, limit=20):
-    """A collapsed Markdown table of the lowest-covered packages."""
+def package_table(rows, limit=20, baseline=None, baseline_branch="base"):
+    """A collapsed Markdown table of the lowest-covered packages.
+
+    With a baseline ({name: covered fraction}), a column shows each package's change against it.
+    """
     if not rows:
         return ""
     # Drop the prefix every package shares, such as a Go module path, cut at a separator.
@@ -85,20 +98,32 @@ def package_table(rows, limit=20):
     if any(name == prefix for name in names):
         prefix = ""
     pipe = "\\|"  # a pipe inside a table cell, even in a code span, must be escaped
-    shown = [f"| {code(name[len(prefix):]).replace('|', pipe)} | {as_percent(covered, measured)}% ({covered} of {measured}) |"
-             for name, covered, measured in rows[:limit]]
+    def cells(name, covered, measured):
+        row = [code(name[len(prefix):]).replace("|", pipe), f"{as_percent(covered, measured)}% ({covered} of {measured})"]
+        if baseline is not None:
+            row.append(change(covered / measured, baseline[name]) if name in baseline else "new")
+        return "| " + " | ".join(row) + " |"
+
+    header = "| Package | Lines |\n| --- | --- |\n"
+    if baseline is not None:
+        header = f"| Package | Lines | vs {baseline_branch} |\n| --- | --- | --- |\n"
+    shown = [cells(*row) for row in rows[:limit]]
     more = f"\n{len(rows) - limit} more packages are not shown.\n" if len(rows) > limit else ""
     return (f"\n<details><summary>Line coverage by package, lowest first ({len(rows)} {'package' if len(rows) == 1 else 'packages'})</summary>\n\n"
-            "| Package | Lines |\n| --- | --- |\n" + "\n".join(shown) + "\n" + more + "\n</details>\n")
+            + header + "\n".join(shown) + "\n" + more + "\n</details>\n")
 
 
-def render(title, marker, head_sha, run_url, measured_path, total_result, diff):
+def render(title, marker, head_sha, run_url, measured_path, total_result, diff, baseline=None):
+    """The report's Markdown. baseline is (label, total result) for the "vs main" figure, or None."""
     of = f" of {code(measured_path)}" if measured_path else ""
     under = f" under {code(measured_path)}" if measured_path else ""
     lines = [marker, f"## {title}", "", f"For {head_sha[:7]} ([CI run]({run_url})).", ""]
     if total_result:
-        percent, measured = total_result
-        lines.append(f"- Total coverage{of}, {measured}: **{percent}%**")
+        percent, measured, fraction = total_result
+        versus = ""
+        if baseline and baseline[1] and baseline[1][1] == measured:
+            versus = f" ({change(fraction, baseline[1][2])} vs {baseline[0]})"
+        lines.append(f"- Total coverage{of}, {measured}: **{percent}%**{versus}")
     else:
         lines.append(f"- Total coverage: n/a, the coverage report measures no lines{under}.")
 
@@ -147,6 +172,9 @@ def main(argv=None):
     report.add_argument("--run-url", required=True)
     report.add_argument("--measured-path", default="")
     report.add_argument("--footer", default="")
+    report.add_argument("--baseline-xml", default="")
+    report.add_argument("--baseline-branch", default="")
+    report.add_argument("--baseline-sha", default="")
     capped = commands.add_parser("cap")
     capped.add_argument("--limit", type=int, required=True)
     capped.add_argument("source")
@@ -169,14 +197,24 @@ def main(argv=None):
             diff = json.loads(Path(args.diff_json).read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             print(f"::warning::Cannot read diff-cover's output {args.diff_json}: {error}")
+    baseline = base_packages = None
+    if args.baseline_xml:
+        try:
+            branch = args.baseline_branch or "base"
+            label = f"{branch} at {args.baseline_sha[:7]}" if args.baseline_sha else branch
+            baseline = (label, total(args.baseline_xml))
+            base_packages = {name: covered / measured for name, covered, measured in packages(args.baseline_xml)}
+        except Exception as error:  # noqa: BLE001 - any bad baseline only drops the comparison
+            print(f"::warning::Cannot read the baseline coverage {args.baseline_xml}, so there is no comparison: {error}")
+            baseline = base_packages = None
     render_args = (args.title, args.marker, args.head_sha, args.run_url, args.measured_path, total_result)
     try:
-        text = render(*render_args, diff)
+        text = render(*render_args, diff, baseline)
     except (KeyError, TypeError, AttributeError) as error:
         print(f"::warning::diff-cover's output has an unexpected shape ({error!r}); reporting the total only.")
-        text = render(*render_args, None)
+        text = render(*render_args, None, baseline)
     try:
-        text += package_table(packages(args.xml))
+        text += package_table(packages(args.xml), baseline=base_packages, baseline_branch=args.baseline_branch or "base")
     except (OSError, ET.ParseError, ValueError) as error:
         print(f"::warning::Cannot list coverage by package: {error}")
     if args.footer.strip():

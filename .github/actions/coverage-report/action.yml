@@ -39,8 +39,12 @@ inputs:
     description: 'Name of the artifact that carries the report from the report mode to the comment mode.'
     required: false
     default: 'coverage-report'
+  baseline-artifact:
+    description: 'Name of an artifact that carries the coverage XML of the default branch, to show each change against it. On a push to the default branch, report mode uploads coverage-xml under this name; on a pull request, it downloads the one from the newest successful push to the base branch by the same workflow, which needs actions: read. Pass it only when the run measured all of its coverage, so a partial run does not become the baseline. Leave empty for no comparison.'
+    required: false
+    default: ''
   github-token:
-    description: 'Token the comment mode posts with. It needs pull-requests: write.'
+    description: 'Token the comment mode posts with, and report mode reads the baseline artifact with. Posting needs pull-requests: write; reading needs actions: read.'
     required: false
     default: ${{ github.token }}
 
@@ -70,6 +74,46 @@ runs:
         "$RUNNER_TEMP/coverage-report-venv/bin/pip" install --quiet --disable-pip-version-check \
           --require-hashes --only-binary :all: -r "$ACTION_PATH/requirements.txt"
 
+    # The baseline from the newest successful push to the base branch, made by this same workflow in this
+    # repository. A pull request, fork or failed run never counts. Any failure leaves the report without a comparison.
+    - name: Download the baseline coverage
+      id: baseline
+      if: ${{ inputs.mode == 'report' && inputs.baseline-artifact != '' && github.event_name == 'pull_request' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        NAME: ${{ inputs.baseline-artifact }}
+      run: |
+        dir="$RUNNER_TEMP/coverage-baseline"
+        rm -rf "$dir" && mkdir -p "$dir/xml"
+        skip() { echo "::warning::$1 ($(head -c 200 "$dir/error")), so the report has no comparison."; exit 0; }
+        workflow="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .workflow_id 2> "$dir/error")" \
+          || skip "Cannot read this run's workflow; the token needs actions: read"
+        runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/runs?branch=${GITHUB_BASE_REF}&event=push&status=success&per_page=10" \
+          --jq '.workflow_runs[] | select(.head_repository.id == .repository.id) | "\(.id) \(.head_sha)"' 2> "$dir/error")" \
+          || skip "Cannot list the successful pushes to ${GITHUB_BASE_REF}"
+        found=""
+        while read -r run sha; do
+          [ -n "$run" ] || continue
+          id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run}/artifacts?name=${NAME}" \
+            --jq '[.artifacts[] | select(.expired | not)][0].id // empty' 2> "$dir/error")" || skip "Cannot list run ${run}'s artifacts"
+          if [ -n "$id" ]; then found="$id $sha"; break; fi
+        done <<< "$runs"
+        if [ -z "$found" ]; then
+          echo "::notice::No ${NAME} artifact from the last 10 successful pushes to ${GITHUB_BASE_REF}, so the report has no comparison."
+          exit 0
+        fi
+        gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${found%% *}/zip" > "$dir/baseline.zip" 2> "$dir/error" \
+          || skip "Cannot download the ${NAME} artifact"
+        # Only the one expected file, flattened, and never a symlink.
+        unzip -q -j -o "$dir/baseline.zip" coverage-baseline.xml -d "$dir/xml" 2> "$dir/error" \
+          || skip "The ${NAME} artifact has no coverage-baseline.xml"
+        if [ -f "$dir/xml/coverage-baseline.xml" ] && [ ! -L "$dir/xml/coverage-baseline.xml" ]; then
+          echo "xml=$dir/xml/coverage-baseline.xml" >> "$GITHUB_OUTPUT"
+          echo "sha=${found#* }" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Write the coverage report
       id: report
       if: ${{ inputs.mode == 'report' }}
@@ -83,6 +127,8 @@ runs:
         TITLE: ${{ inputs.title }}
         MARKER: ${{ inputs.marker }}
         FOOTER: ${{ inputs.footer }}
+        BASELINE_XML: ${{ steps.baseline.outputs.xml }}
+        BASELINE_SHA: ${{ steps.baseline.outputs.sha }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
@@ -92,7 +138,9 @@ runs:
         compare="${COMPARE_BRANCH:-${GITHUB_BASE_REF:+origin/$GITHUB_BASE_REF}}"
         diff_cover="$RUNNER_TEMP/coverage-report-venv/bin/diff-cover"
         diff_json=""
-        if [ -z "$compare" ]; then
+        if [ -z "$compare" ] && [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+          :  # a push has no base to compare with, which is expected
+        elif [ -z "$compare" ]; then
           echo "::warning::No compare-branch and no pull request base branch, so changed lines are not measured."
         elif [ ! -x "$diff_cover" ]; then
           echo "::warning::diff-cover is not installed; see the install step."
@@ -104,7 +152,8 @@ runs:
         python3 "$ACTION_PATH/coverage_report.py" report \
           --xml="$COVERAGE_XML" --diff-json="$diff_json" --output="$out/coverage-report.md" \
           --title="$TITLE" --marker="$MARKER" --head-sha="$HEAD_SHA" --run-url="$RUN_URL" \
-          --measured-path="$MEASURED_PATH" --footer="$FOOTER"
+          --measured-path="$MEASURED_PATH" --footer="$FOOTER" \
+          --baseline-xml="$BASELINE_XML" --baseline-branch="$GITHUB_BASE_REF" --baseline-sha="$BASELINE_SHA"
         if [ -f "$out/coverage-report.md" ]; then
           cat "$out/coverage-report.md" >> "$GITHUB_STEP_SUMMARY"
           echo "report-path=$out/coverage-report.md" >> "$GITHUB_OUTPUT"
@@ -118,6 +167,31 @@ runs:
         name: ${{ inputs.artifact-name }}
         path: ${{ steps.report.outputs.report-path }}
         retention-days: 7
+        overwrite: true
+
+    - name: Stage the baseline coverage
+      id: stage-baseline
+      if: >-
+        ${{ inputs.mode == 'report' && inputs.baseline-artifact != '' && github.event_name == 'push'
+        && github.ref_name == github.event.repository.default_branch }}
+      continue-on-error: true
+      shell: bash
+      env:
+        COVERAGE_XML: ${{ inputs.coverage-xml }}
+      run: |
+        dir="$RUNNER_TEMP/coverage-baseline-upload"
+        mkdir -p "$dir"
+        cp "$COVERAGE_XML" "$dir/coverage-baseline.xml"
+        echo "path=$dir/coverage-baseline.xml" >> "$GITHUB_OUTPUT"
+
+    - name: Upload the baseline coverage
+      if: ${{ steps.stage-baseline.outputs.path != '' }}
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.baseline-artifact }}
+        path: ${{ steps.stage-baseline.outputs.path }}
+        retention-days: 30
         overwrite: true
 
     # Fork and Dependabot pull requests get a read-only token, so they keep only the job summary.

@@ -15,7 +15,7 @@ The report shows:
 
 For 1a2b3c4 ([CI run](https://github.com/OWNER/REPO/actions/runs/1)).
 
-- Total coverage of `src/app`, lines and branches: **91.2%**
+- Total coverage of `src/app`, lines and branches: **91.2%** (+0.3 vs main at 9f8e7d6)
 - Changed-line coverage: **50.0%** (5 of 10 lines)
 
 Uncovered changed lines:
@@ -24,11 +24,11 @@ Uncovered changed lines:
 
 <details><summary>Line coverage by package, lowest first (3 packages)</summary>
 
-| Package | Lines |
-| --- | --- |
-| `app.api` | 84.0% (84 of 100) |
-| `app` | 92.5% (37 of 40) |
-| `app.models` | 100.0% (60 of 60) |
+| Package | Lines | vs main |
+| --- | --- | --- |
+| `app.api` | 84.0% (84 of 100) | -1.0 |
+| `app` | 92.5% (37 of 40) | new |
+| `app.models` | 100.0% (60 of 60) | 0.0 |
 
 </details>
 ```
@@ -97,6 +97,36 @@ Keep `continue-on-error` and `timeout-minutes` on both `uses:` steps. Every step
 
 The `concurrency` group lets only one comment job per workflow and pull request run at a time, so two quick pushes cannot both create a comment. It queues jobs rather than cancelling them: GitHub orders jobs by when they reach the group, so with `cancel-in-progress: true` a late job for an older commit could cancel the current commit's job and then skip its own stale report, leaving no current comment. `queue: max` keeps every pending job too, so a stale one cannot replace the current one while it waits. If one workflow posts more than one report, add the report's name to the group as well, or the comment jobs cancel each other.
 
+### Compared with main
+
+Set `baseline-artifact` in report mode, and run the job on pushes to the default branch as well as on pull requests, to show how a pull request changes coverage. The "vs main" figures in the example above come from it.
+
+```yaml
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    permissions:
+      contents: read
+      actions: read # to download the baseline
+    steps:
+      # ...
+      - name: Report coverage
+        uses: nscaledev/quality-tooling/.github/actions/coverage-report@main
+        with:
+          coverage-xml: coverage.xml
+          baseline-artifact: coverage-baseline
+```
+
+On a push to the default branch, report mode uploads `coverage-xml` under that name and keeps it for 30 days. On a pull request, it downloads the one saved by the newest successful push to the base branch, made by the same workflow in the same repository (a pull request, fork or failed run never counts), and the report shows the change in percentage points: on the total line, and in a "vs main" column of the package table, where a package the baseline lacks shows as `new`. Totals are only compared when both measure the same thing, lines or lines and branches.
+
+The baseline is the base branch's newest successful run, not the commit the pull request branched from, so if the base branch has moved on since, its changes show up in the comparison until the branch is updated. The report names the baseline commit. Upload is unconditional on a push, so pass `baseline-artifact` only when the run measured all of its coverage (for example, leave it empty when some test shards did not report); a red run is skipped anyway. Without a baseline, because none has been saved yet, it expired, the last 10 successful pushes saved none, or the token lacks `actions: read`, the report has no comparison and says why in the job log.
+
+### Fetching less history
+
 Instead of fetching the full history, you can check out with `fetch-depth: 2` and set `compare-branch: HEAD^1`: on a pull request the checkout is the merge commit, and its first parent is the base branch. With `fetch-depth: 1`, `HEAD^1` does not exist and changed lines are not measured.
 
 ## Inputs
@@ -111,7 +141,8 @@ Instead of fetching the full history, you can check out with `fetch-depth: 2` an
 | `marker` | both | `<!-- coverage-report -->` | Hidden HTML comment the report starts with. Use the same value in both modes, and a different one for each report on the same pull request. |
 | `footer` | report | | Markdown added at the end of the report, such as a note that only some test shards reported. |
 | `artifact-name` | both | `coverage-report` | Artifact that carries the report from one mode to the other. Like `marker`, use a different one for each report in a workflow run; a later upload with the same name replaces the earlier one, so in a test matrix report from one shard only. |
-| `github-token` | comment | `github.token` | Token to comment with; needs `pull-requests: write`. The earlier comment is looked up among those by `github-actions[bot]`, so keep the default token. |
+| `baseline-artifact` | report | | Artifact name for the default branch's coverage XML. Uploaded on pushes to the default branch, downloaded on pull requests (needs `actions: read`) to show the change against it. See [Compared with main](#compared-with-main). |
+| `github-token` | both | `github.token` | Token to comment with, which needs `pull-requests: write`, and to read the baseline with, which needs `actions: read`. The earlier comment is looked up among those by `github-actions[bot]`, so keep the default token. |
 
 ## Outputs
 
