@@ -191,8 +191,11 @@ class Baseline(unittest.TestCase):
 
     def test_no_change_shows_zero_not_a_signed_zero(self):
         self.assertEqual(coverage_report.change(0.5, 0.5), "0.0")
-        self.assertEqual(coverage_report.change(0.5004, 0.5), "0.0")
         self.assertEqual(coverage_report.change(0.4, 0.5), "-10.0")
+
+    def test_a_change_too_small_to_round_keeps_its_direction(self):
+        self.assertEqual(coverage_report.change(9999 / 10000, 1.0), "-<0.1")
+        self.assertEqual(coverage_report.change(0.5004, 0.5), "+<0.1")
 
     def test_totals_of_different_kinds_are_not_compared(self):
         text = self.with_baseline(self.BASE.replace('branches-valid="2"', 'branches-valid="0"'), "--baseline-branch", "main")
@@ -200,6 +203,10 @@ class Baseline(unittest.TestCase):
 
     def test_an_unreadable_baseline_leaves_the_report_as_without_one(self):
         self.assertEqual(self.with_baseline("not xml", "--baseline-branch", "main"), report(FIXTURES / "cobertura.xml"))
+
+    def test_a_baseline_with_an_impossible_count_leaves_the_report_as_without_one(self):
+        bad = self.BASE.replace('lines-valid="6"', 'lines-valid="inf"').replace('hits="1"', 'hits="inf"', 1)
+        self.assertEqual(self.with_baseline(bad, "--baseline-branch", "main"), report(FIXTURES / "cobertura.xml"))
 
 
 class Cap(unittest.TestCase):

@@ -40,7 +40,7 @@ inputs:
     required: false
     default: 'coverage-report'
   baseline-artifact:
-    description: 'Name of an artifact that carries the coverage XML of the default branch, to show each change against it. On a push to the default branch, report mode uploads coverage-xml under this name; on a pull request, it downloads the newest one from the base branch, which needs actions: read. Leave empty for no comparison.'
+    description: 'Name of an artifact that carries the coverage XML of the default branch, to show each change against it. On a push to the default branch, report mode uploads coverage-xml under this name; on a pull request, it downloads the one from the newest successful push to the base branch by the same workflow, which needs actions: read. Pass it only when the run measured all of its coverage, so a partial run does not become the baseline. Leave empty for no comparison.'
     required: false
     default: ''
   github-token:
@@ -74,7 +74,8 @@ runs:
         "$RUNNER_TEMP/coverage-report-venv/bin/pip" install --quiet --disable-pip-version-check \
           --require-hashes --only-binary :all: -r "$ACTION_PATH/requirements.txt"
 
-    # The newest unexpired baseline from a run on the base branch. Any failure leaves the report without a comparison.
+    # The baseline from the newest successful push to the base branch, made by this same workflow in this
+    # repository. A pull request, fork or failed run never counts. Any failure leaves the report without a comparison.
     - name: Download the baseline coverage
       id: baseline
       if: ${{ inputs.mode == 'report' && inputs.baseline-artifact != '' && github.event_name == 'pull_request' }}
@@ -85,18 +86,31 @@ runs:
         NAME: ${{ inputs.baseline-artifact }}
       run: |
         dir="$RUNNER_TEMP/coverage-baseline"
-        rm -rf "$dir" && mkdir -p "$dir"
-        found="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${NAME}&per_page=100" \
-          --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == env.GITHUB_BASE_REF)][0] | "\(.id) \(.workflow_run.head_sha)"' \
-          2> "$dir/error")" || { echo "::warning::Cannot list the baseline coverage artifacts ($(head -c 200 "$dir/error")); the token needs actions: read."; exit 0; }
-        if [ -z "$found" ] || [ "$found" = "null null" ]; then
-          echo "::notice::No ${NAME} artifact from ${GITHUB_BASE_REF} yet, so the report has no comparison."
+        rm -rf "$dir" && mkdir -p "$dir/xml"
+        skip() { echo "::warning::$1 ($(head -c 200 "$dir/error")), so the report has no comparison."; exit 0; }
+        workflow="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .workflow_id 2> "$dir/error")" \
+          || skip "Cannot read this run's workflow; the token needs actions: read"
+        runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/runs?branch=${GITHUB_BASE_REF}&event=push&status=success&per_page=10" \
+          --jq '.workflow_runs[] | select(.head_repository.id == .repository.id) | "\(.id) \(.head_sha)"' 2> "$dir/error")" \
+          || skip "Cannot list the successful pushes to ${GITHUB_BASE_REF}"
+        found=""
+        while read -r run sha; do
+          [ -n "$run" ] || continue
+          id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run}/artifacts?name=${NAME}" \
+            --jq '[.artifacts[] | select(.expired | not)][0].id // empty' 2> "$dir/error")" || skip "Cannot list run ${run}'s artifacts"
+          if [ -n "$id" ]; then found="$id $sha"; break; fi
+        done <<< "$runs"
+        if [ -z "$found" ]; then
+          echo "::notice::No ${NAME} artifact from the last 10 successful pushes to ${GITHUB_BASE_REF}, so the report has no comparison."
           exit 0
         fi
-        gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${found%% *}/zip" > "$dir/baseline.zip"
-        unzip -q -o "$dir/baseline.zip" -d "$dir"
-        if [ -f "$dir/coverage-baseline.xml" ]; then
-          echo "xml=$dir/coverage-baseline.xml" >> "$GITHUB_OUTPUT"
+        gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${found%% *}/zip" > "$dir/baseline.zip" 2> "$dir/error" \
+          || skip "Cannot download the ${NAME} artifact"
+        # Only the one expected file, flattened, and never a symlink.
+        unzip -q -j -o "$dir/baseline.zip" coverage-baseline.xml -d "$dir/xml" 2> "$dir/error" \
+          || skip "The ${NAME} artifact has no coverage-baseline.xml"
+        if [ -f "$dir/xml/coverage-baseline.xml" ] && [ ! -L "$dir/xml/coverage-baseline.xml" ]; then
+          echo "xml=$dir/xml/coverage-baseline.xml" >> "$GITHUB_OUTPUT"
           echo "sha=${found#* }" >> "$GITHUB_OUTPUT"
         fi
 

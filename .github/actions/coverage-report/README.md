@@ -121,9 +121,9 @@ jobs:
           baseline-artifact: coverage-baseline
 ```
 
-On a push to the default branch, report mode uploads `coverage-xml` under that name and keeps it for 30 days. On a pull request, it downloads the newest one from the base branch, and the report shows the change in percentage points: on the total line, and in a "vs main" column of the package table, where a package the baseline lacks shows as `new`. Totals are only compared when both measure the same thing, lines or lines and branches.
+On a push to the default branch, report mode uploads `coverage-xml` under that name and keeps it for 30 days. On a pull request, it downloads the one saved by the newest successful push to the base branch, made by the same workflow in the same repository (a pull request, fork or failed run never counts), and the report shows the change in percentage points: on the total line, and in a "vs main" column of the package table, where a package the baseline lacks shows as `new`. Totals are only compared when both measure the same thing, lines or lines and branches.
 
-The baseline is the base branch's newest run, not the commit the pull request branched from, so if the base branch has moved on since, its changes show up in the comparison until the branch is updated. The report names the baseline commit. Without a baseline, because none has been saved yet, it expired, or the token lacks `actions: read`, the report has no comparison and says why in the job log.
+The baseline is the base branch's newest successful run, not the commit the pull request branched from, so if the base branch has moved on since, its changes show up in the comparison until the branch is updated. The report names the baseline commit. Upload is unconditional on a push, so pass `baseline-artifact` only when the run measured all of its coverage (for example, leave it empty when some test shards did not report); a red run is skipped anyway. Without a baseline, because none has been saved yet, it expired, the last 10 successful pushes saved none, or the token lacks `actions: read`, the report has no comparison and says why in the job log.
 
 ### Fetching less history
 

@@ -69,9 +69,13 @@ def packages(xml_path):
 
 
 def change(now, before):
-    """Percentage-point change between two covered fractions: "+0.4", "-1.2" or "0.0"."""
+    """Percentage-point change between two covered fractions: "+0.4", "-1.2", "0.0", or "-<0.1" for a change too small to round."""
     points = round(100 * (now - before), 1)
-    return f"{points:+.1f}" if points else "0.0"
+    if points:
+        return f"{points:+.1f}"
+    if now == before:
+        return "0.0"
+    return "+<0.1" if now > before else "-<0.1"
 
 
 def code(text):
@@ -200,7 +204,7 @@ def main(argv=None):
             label = f"{branch} at {args.baseline_sha[:7]}" if args.baseline_sha else branch
             baseline = (label, total(args.baseline_xml))
             base_packages = {name: covered / measured for name, covered, measured in packages(args.baseline_xml)}
-        except (OSError, ET.ParseError, ValueError) as error:
+        except Exception as error:  # noqa: BLE001 - any bad baseline only drops the comparison
             print(f"::warning::Cannot read the baseline coverage {args.baseline_xml}, so there is no comparison: {error}")
             baseline = base_packages = None
     render_args = (args.title, args.marker, args.head_sha, args.run_url, args.measured_path, total_result)
