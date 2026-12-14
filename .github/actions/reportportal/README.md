@@ -61,7 +61,7 @@ Tests are laid out one after another, ending when the step runs, so durations ar
 
 #### Attaching a failure analysis to the launch
 
-Give the import step a text file in `launch-log-path` and it is posted as a log on the launch itself, before the launch is finished, so it sits next to the failed tests. The usual file is the failure analysis written by `test-results-report`, which runs earlier in the same job:
+Give the import step a Markdown file in `launch-log-path` and it is posted, rendered as Markdown, as a log on the launch itself, before the launch is finished, so it sits next to the failed tests. The usual file is the failure analysis written by `test-results-report`, which runs earlier in the same job:
 
 ```yaml
 - name: Import the results into ReportPortal
@@ -80,11 +80,15 @@ A missing or empty file (for example a passing run, which has no analysis) is sk
 
 #### Attaching each failed test's AI annotation
 
-`test-history-path` takes the NDJSON spool `test-results-report` writes when it publishes test history. Each line carries the testcase's raw JUnit `classname` and `name` as `junit`, and a failed test the AI analysis annotated also carries `ai`, the same values Grafana gets as `test.history.ai.*`. After a test is replayed with status `FAILED`, the step looks up its exact `(classname, name)`, the key it already reads from the JUnit file (`classname` or `""`, `name` or `""`), and posts the annotation as an `INFO` log on that test item. Nothing is matched loosely: a name that differs in case, whitespace or a suffix gets nothing, and so does a passed or skipped test.
+`test-history-path` takes the NDJSON spool `test-results-report` writes when it publishes test history. Each line carries the testcase's raw JUnit `classname` and `name` as `junit`, and a failed test the AI analysis annotated also carries `ai`, the same values Grafana gets as `test.history.ai.*`. After a test is replayed with status `FAILED`, the step looks up its exact `(classname, name)`, the key it already reads from the JUnit file (`classname` or `""`, `name` or `""`), and posts the annotation as an `INFO` log on that test item, one millisecond after the failure log so it always sorts after it. Nothing is matched loosely: a name that differs in case, whitespace or a suffix gets nothing, and so does a passed or skipped test.
 
 The log starts with `AI failure analysis (<match_strategy>)`. `single_pattern` means the analysis found one run-wide pattern and applied it to every failure, not to this test specifically; `text_match` means the pattern matched this test's failure text. The annotation is `INFO` rather than `ERROR` so ReportPortal's auto-analysis and error filters keep working on the real failure text.
 
-A missing or unreadable spool, or a line that is not JSON, is a notice and the tests import as usual. A key that appears with two different annotations is skipped with a warning rather than guessed. A refused log is a warning and never stops the launch being finished; `ai-logs-attached` counts the annotations that arrived.
+The spool is appended to, so it can hold lines from earlier runs or attempts. Only lines whose `run_id` and `run_attempt` match `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` are used. Without those variables, as when run locally, every line is used and the step says so in a notice.
+
+One test can have several different annotations. For example, a pytest test whose call failed and whose teardown errored is two events in the spool but one testcase in the JUnit file. Each different annotation is attached as its own log, labelled with its match strategy; a repeated one is attached once.
+
+A missing or unreadable spool, or a line that is not JSON, is a notice and the tests import as usual. A refused log is a warning and never stops the launch being finished; `ai-logs-attached` counts the annotation logs that arrived.
 
 ## Inputs
 
@@ -124,7 +128,7 @@ A missing or unreadable spool, or a line that is not JSON, is a notice and the t
 | `reported-items` | Tests the launch held when checked. Empty when it could not be read. |
 | `expected-items` | Test cases counted in the JUnit files. |
 | `imported` | With `import`: `true` when the files were replayed into the launch, `false` when they could not be, including when they held no test cases. Empty in other modes. |
-| `ai-logs-attached` | With `import`: how many failed tests got their AI annotation from `test-history-path`. Empty when the import did not run or failed. |
+| `ai-logs-attached` | With `import`: how many AI annotation logs from `test-history-path` were attached to failed tests. Empty when the import did not run or failed. |
 | `launch-log-attached` | With `import`: `true` when the `launch-log-path` file was attached to the launch, `false` when none was given, it was skipped or ReportPortal refused it. Empty when the import did not run or failed. |
 
 ## Conventions

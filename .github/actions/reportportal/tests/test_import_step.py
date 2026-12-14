@@ -18,6 +18,10 @@ import reportportal as rp
 from github_outputs import read_outputs
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "reportportal.py"
+# test-results-report's golden spool and the JUnit file it was built from, which its Go tests keep current.
+GOLDEN = Path(__file__).resolve().parents[2] / "test-results-report" / "testdata"
+# The workflow run the import step runs in, unless a test says otherwise.
+THIS_RUN = {"GITHUB_RUN_ID": "1001", "GITHUB_RUN_ATTEMPT": "1"}
 LAUNCH = "finished-launch"
 
 # A hardware run: one pass, one failure, one test whose setup and teardown both error, and one skip.
@@ -96,7 +100,7 @@ def stand_in() -> Iterator[StandIn]:
 
 
 def run_import(
-    tmp_path: Path, endpoint: str, junit: str, launch_log_path: str = "", test_history_path: str = ""
+    tmp_path: Path, endpoint: str, junit: str, launch_log_path: str = "", test_history_path: str = "", run: dict[str, str] | None = None
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
     """Run the import step as the action does, on a JUnit file with the given content."""
     results = tmp_path / "hardware.xml"
@@ -113,6 +117,7 @@ def run_import(
         "INPUT_LAUNCH_UUID": LAUNCH,
         "INPUT_LAUNCH_LOG_PATH": launch_log_path,
         "INPUT_TEST_HISTORY_PATH": test_history_path,
+        **(THIS_RUN if run is None else run),
     }
     process = subprocess.run(
         [sys.executable, str(SCRIPT), "import"], env=environment, cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False
@@ -244,7 +249,7 @@ def test_the_launch_log_file_is_posted_on_the_launch_before_it_is_finished(tmp_p
     assert (outputs["imported"], outputs["launch-log-attached"]) == ("true", "true")
     [log] = launch_logs(stand_in.sent)
     assert (log.body["launchUuid"], log.body["level"]) == (LAUNCH, "INFO")
-    assert "SLURM adopt failed on every node." in log.body["message"]
+    assert log.body["message"] == rp.MARKDOWN_MODE + "## Test Failure Analysis\nSLURM adopt failed on every node."
     finish = next(i for i, s in enumerate(stand_in.sent) if s.path.endswith(f"/{LAUNCH}/finish"))
     assert stand_in.sent.index(log) < finish
 
@@ -319,8 +324,16 @@ def write_spool(tmp_path: Path, *events: dict[str, Any]) -> str:
     return str(spool)
 
 
-def spool_event(classname: str, name: str, ai: dict[str, str] | None = ADOPT_AI, status: str = "failed") -> dict[str, Any]:
-    event: dict[str, Any] = {"test_id": f"{classname}::{name}", "status": status, "junit": {"classname": classname, "name": name}}
+def spool_event(
+    classname: str, name: str, ai: dict[str, str] | None = ADOPT_AI, status: str = "failed", run_id: str = "1001", run_attempt: int = 1
+) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "test_id": f"{classname}::{name}",
+        "status": status,
+        "junit": {"classname": classname, "name": name},
+    }
     if ai is not None:
         event["ai"] = ai
     return event
@@ -355,6 +368,8 @@ def test_a_failed_test_gets_the_ai_annotation_with_its_exact_junit_key(tmp_path:
     assert message.startswith(rp.MARKDOWN_MODE + "**AI failure analysis (single_pattern: run-wide pattern, not matched to this test specifically)**")
     for label, value in [("Category", "infra/external"), ("Likely reason", "The node was still draining"), ("Next check", "Check the node's drain state.")]:
         assert f"- **{label}:** {value}" in message
+    failure = next(s.body for s in stand_in.sent if s.body.get("level") == "ERROR" and s.body.get("itemUuid") == log["itemUuid"])
+    assert log["time"] == failure["time"] + 1  # sorts after the failure it explains
 
 
 @pytest.mark.parametrize(
@@ -408,27 +423,86 @@ def test_lines_that_are_not_json_are_skipped_and_the_rest_are_read(tmp_path: Pat
     annotations = rp.read_ai_annotations(str(spool))
 
     # Assert
-    assert annotations == {("test_adopt", "test_adopt"): ADOPT_AI}
+    assert annotations == {("test_adopt", "test_adopt"): [ADOPT_AI]}
 
 
-def test_a_key_with_differing_annotations_is_skipped_with_a_warning(tmp_path: Path, stand_in: StandIn) -> None:
-    """Given the same test key twice with different annotations, neither is attached rather than one guessed; the same annotation twice is fine."""
+def test_each_distinct_annotation_of_a_test_is_attached_once(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given one test key with two different annotations, such as a call failure and a teardown error that the JUnit file merges into one test, each is attached as its own log, labelled with its match strategy; a repeated annotation is attached once."""
     # Arrange
+    teardown = {**ADOPT_AI, "likely_reason": "Teardown lost the node", "match_strategy": "text_match"}
     spool = write_spool(
         tmp_path,
         spool_event("test_adopt", "test_adopt"),
-        spool_event("test_adopt", "test_adopt", ai={**ADOPT_AI, "likely_reason": "Something else"}),
-        spool_event("test_burn_in", "test_dcgmi[a]"),
-        spool_event("test_burn_in", "test_dcgmi[a]"),
+        spool_event("test_adopt", "test_adopt", ai=teardown),
+        spool_event("test_adopt", "test_adopt"),
     )
 
     # Act
-    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+
+    # Assert
+    assert outputs["ai-logs-attached"] == "2"
+    logs = ai_logs(stand_in.sent)
+    assert {log["itemUuid"] for log in logs} == {item_named(stand_in.sent, "test_adopt::test_adopt")}
+    assert [log["message"] for log in logs] == [rp.ai_log_message(ADOPT_AI), rp.ai_log_message(teardown)]
+    assert "(text_match)" in logs[1]["message"]
+
+
+def test_only_this_runs_spool_lines_are_used(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a spool that also holds the same test's lines from an earlier run and an earlier attempt, only this run's annotation is attached."""
+    # Arrange
+    stale = {**ADOPT_AI, "likely_reason": "An earlier run's reason"}
+    spool = write_spool(
+        tmp_path,
+        spool_event("test_adopt", "test_adopt", ai=stale, run_id="999"),
+        spool_event("test_adopt", "test_adopt", ai=stale, run_attempt=2),
+        spool_event("test_adopt", "test_adopt"),
+    )
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool, run={"GITHUB_RUN_ID": "1001", "GITHUB_RUN_ATTEMPT": "1"})
 
     # Assert
     assert outputs["ai-logs-attached"] == "1"
-    assert [log["itemUuid"] for log in ai_logs(stand_in.sent)] == [item_named(stand_in.sent, "test_burn_in::test_dcgmi[a]")]
-    assert "::warning title=ReportPortal AI annotation skipped::test_adopt::test_adopt" in process.stdout.replace("'", "")
+    [log] = ai_logs(stand_in.sent)
+    assert log["message"] == rp.ai_log_message(ADOPT_AI)
+
+
+def test_without_the_run_variables_every_line_is_used_with_a_notice(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given no GITHUB_RUN_ID or GITHUB_RUN_ATTEMPT, as when run locally, the spool is not filtered by run and the step says so."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt", run_id="999"))
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool, run={})
+
+    # Assert
+    assert outputs["ai-logs-attached"] == "1"
+    assert "::notice title=ReportPortal AI annotations not filtered by run::" in process.stdout
+
+
+def test_the_golden_spool_annotates_exactly_its_failed_tests(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given test-results-report's golden spool and the JUnit file it was built from, each annotated failure gets exactly its golden ai fields on its own item, and the passed test gets nothing."""
+    # Arrange
+    golden = [json.loads(line) for line in (GOLDEN / "spool-golden.ndjson").read_text().splitlines()]
+    annotated = [event for event in golden if "ai" in event]
+    assert len(annotated) == 2 and any(event["junit"]["classname"] == "" for event in annotated)
+
+    # Act
+    process, outputs = run_import(
+        tmp_path, stand_in.url, (GOLDEN / "spool-golden-junit.xml").read_text(), test_history_path=str(GOLDEN / "spool-golden.ndjson")
+    )
+
+    # Assert
+    assert process.returncode == 0
+    assert outputs["ai-logs-attached"] == str(len(annotated))
+    logs = ai_logs(stand_in.sent)
+    expected = {item_named(stand_in.sent, f"{e['junit']['classname']}::{e['junit']['name']}"): rp.ai_log_message(e["ai"]) for e in annotated}
+    assert {log["itemUuid"]: log["message"] for log in logs} == expected
+    assert len(logs) == len(expected)
+    for event in annotated:
+        for field, _ in rp.AI_FIELDS:
+            assert f"{event['ai'][field]}" in expected[item_named(stand_in.sent, f"{event['junit']['classname']}::{event['junit']['name']}")]
 
 
 def test_a_refused_annotation_log_still_finishes_the_launch(tmp_path: Path, stand_in: StandIn) -> None:

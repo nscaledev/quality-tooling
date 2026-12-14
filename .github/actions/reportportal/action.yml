@@ -82,7 +82,7 @@ inputs:
     required: false
     default: ''
   test-history-path:
-    description: 'With mode import, the NDJSON spool from test-results-report (its test-history-spool-path output). Each failed test whose exact JUnit classname and name has an AI failure annotation in it gets that annotation as an INFO log. A missing or unreadable file is skipped with a notice.'
+    description: 'With mode import, the NDJSON spool from test-results-report (its test-history-spool-path output). Only lines of this run (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT) are used. Each failed test whose exact JUnit classname and name has AI failure annotations in it gets each distinct one as an INFO log. A missing or unreadable file is skipped with a notice.'
     required: false
     default: ''
   completeness-timeout:
@@ -119,7 +119,7 @@ outputs:
     description: '"true" when mode import attached the launch-log-path file to the launch, "false" when none was given, it was skipped or ReportPortal refused it. Empty when the import did not run or failed.'
     value: ${{ steps.import.outputs.launch-log-attached }}
   ai-logs-attached:
-    description: 'With mode import, how many failed tests got their AI failure annotation from test-history-path as a log. Empty when the import did not run or failed.'
+    description: 'With mode import, how many AI failure annotation logs from test-history-path were attached to failed tests. Empty when the import did not run or failed.'
     value: ${{ steps.import.outputs.ai-logs-attached }}
 
 runs:
