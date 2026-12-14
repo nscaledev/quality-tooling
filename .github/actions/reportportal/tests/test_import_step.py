@@ -43,6 +43,7 @@ class StandIn(NamedTuple):
     sent: list[Sent]
     held: dict[str, int]  # the failed and passed tests the launch held before the replay
     reject_items: dict[str, bool]
+    reject_launch_log: dict[str, bool]
 
 
 @pytest.fixture
@@ -51,6 +52,7 @@ def stand_in() -> Iterator[StandIn]:
     sent: list[Sent] = []
     held = {"failed": 0, "passed": 0}
     reject_items = {"on": False}
+    reject_launch_log = {"on": False}
     counter = iter(range(1, 1000))
 
     class Handler(BaseHTTPRequestHandler):
@@ -68,7 +70,9 @@ def stand_in() -> Iterator[StandIn]:
         def _write(self) -> None:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
             sent.append(Sent(self.command, self.path, body))
-            if reject_items["on"] and self.command == "POST" and "/item" in self.path:
+            item_refused = reject_items["on"] and self.command == "POST" and "/item" in self.path
+            launch_log_refused = reject_launch_log["on"] and self.path.endswith("/log/entry") and "itemUuid" not in body
+            if item_refused or launch_log_refused:
                 self._answer(500, {})
             else:
                 # A rerun answers with the launch it reopened, not a new one.
@@ -82,13 +86,15 @@ def stand_in() -> Iterator[StandIn]:
     server = HTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    yield StandIn(f"http://127.0.0.1:{server.server_port}", sent, held, reject_items)
+    yield StandIn(f"http://127.0.0.1:{server.server_port}", sent, held, reject_items, reject_launch_log)
     server.shutdown()
     server.server_close()
     thread.join()
 
 
-def run_import(tmp_path: Path, endpoint: str, junit: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+def run_import(
+    tmp_path: Path, endpoint: str, junit: str, launch_log_path: str = ""
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
     """Run the import step as the action does, on a JUnit file with the given content."""
     results = tmp_path / "hardware.xml"
     results.write_text(junit)
@@ -102,6 +108,7 @@ def run_import(tmp_path: Path, endpoint: str, junit: str) -> tuple[subprocess.Co
         "INPUT_API_KEY": "k",
         "INPUT_JUNIT_PATHS": str(results),
         "INPUT_LAUNCH_UUID": LAUNCH,
+        "INPUT_LAUNCH_LOG_PATH": launch_log_path,
     }
     process = subprocess.run(
         [sys.executable, str(SCRIPT), "import"], env=environment, cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False
@@ -212,3 +219,79 @@ def test_a_file_without_test_cases_is_a_lost_run_and_leaves_the_launch_alone(tmp
     assert outputs["imported"] == "false"
     assert "No test cases found" in process.stdout
     assert stand_in.sent == []
+
+
+def launch_logs(sent: list[Sent]) -> list[Sent]:
+    """The logs posted on the launch itself, which carry no item."""
+    return [s for s in sent if s.path.endswith("/log/entry") and "itemUuid" not in s.body]
+
+
+def test_the_launch_log_file_is_posted_on_the_launch_before_it_is_finished(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a failure analysis file, when the run is replayed, its text is posted as a log on the reopened launch with no item, before the launch is finished."""
+    # Arrange
+    analysis = tmp_path / "analysis.md"
+    analysis.write_text("## Test Failure Analysis\nSLURM adopt failed on every node.\n")
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, str(analysis))
+
+    # Assert
+    assert process.returncode == 0
+    assert (outputs["imported"], outputs["launch-log-attached"]) == ("true", "true")
+    [log] = launch_logs(stand_in.sent)
+    assert (log.body["launchUuid"], log.body["level"]) == (LAUNCH, "INFO")
+    assert "SLURM adopt failed on every node." in log.body["message"]
+    finish = next(i for i, s in enumerate(stand_in.sent) if s.path.endswith(f"/{LAUNCH}/finish"))
+    assert stand_in.sent.index(log) < finish
+
+
+@pytest.mark.parametrize("content", [None, "  \n"], ids=["missing", "empty"])
+def test_a_missing_or_empty_launch_log_file_is_skipped_and_the_tests_are_still_imported(
+    tmp_path: Path, stand_in: StandIn, content: str | None
+) -> None:
+    """Given a launch-log-path that does not exist or holds only whitespace, such as a passing run with no analysis, the tests are imported and no launch log is sent."""
+    # Arrange
+    analysis = tmp_path / "analysis.md"
+    if content is not None:
+        analysis.write_text(content)
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, str(analysis))
+
+    # Assert
+    assert (outputs["imported"], outputs["launch-log-attached"]) == ("true", "false")
+    assert "::notice title=ReportPortal launch log skipped::" in process.stdout
+    assert launch_logs(stand_in.sent) == []
+
+
+def test_a_refused_launch_log_is_warned_and_the_launch_is_still_finished(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given ReportPortal refusing the launch log, the step warns, still finishes the launch with its status, and reports the tests as imported."""
+    # Arrange
+    stand_in.reject_launch_log["on"] = True
+    analysis = tmp_path / "analysis.md"
+    analysis.write_text("analysis")
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, str(analysis))
+
+    # Assert
+    assert process.returncode == 0
+    assert (outputs["imported"], outputs["launch-log-attached"]) == ("true", "false")
+    assert "::warning title=ReportPortal launch log not attached::" in process.stdout
+    assert next(s for s in stand_in.sent if s.path.endswith(f"/{LAUNCH}/finish")).body["status"] == "FAILED"
+
+
+def test_a_long_launch_log_is_cut_with_a_note(tmp_path: Path) -> None:
+    """Given a file longer than the limit, the text read for the launch log stops at the limit and says where the full text is."""
+    # Arrange
+    analysis = tmp_path / "analysis.md"
+    analysis.write_text("x" * (rp.LAUNCH_LOG_LIMIT + 10))
+
+    # Act
+    text = rp.read_launch_log(str(analysis))
+
+    # Assert
+    assert text is not None
+    body, note = text.split("\n\n", 1)
+    assert body == "x" * rp.LAUNCH_LOG_LIMIT
+    assert "job summary has the full text" in note

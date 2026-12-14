@@ -496,6 +496,9 @@ class JunitResult(NamedTuple):
 
 
 STATUS_RANK = {"PASSED": 0, "SKIPPED": 1, "FAILED": 2}
+# A launch log is read on the launch page, so a file longer than a long report is cut. 32,000 characters is
+# several times a typical failure analysis and keeps each request small.
+LAUNCH_LOG_LIMIT = 32_000
 
 
 def junit_status(case: ET.Element) -> tuple[str, str]:
@@ -657,7 +660,49 @@ def finish_launch(server: Server, launch_uuid: str, end: datetime, status: str |
     server.request("PUT", f"/launch/{launch_uuid}/finish", body)
 
 
-def import_results(server: Server, launch_uuid: str, results: list[JunitResult]) -> None:
+def read_launch_log(path: str) -> str | None:
+    """Read the file to attach to the launch, cut to LAUNCH_LOG_LIMIT characters.
+
+    Args:
+        path: The file, or empty when none was given.
+
+    Returns:
+        Its text, or None with a notice when it is missing, empty or unreadable, since a run without the
+        file (for example one whose analysis did not run) still imports its tests.
+    """
+    if not path:
+        return None
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError as error:
+        notice("ReportPortal launch log skipped", f"Cannot read '{path}': {describe(error)}.")
+        return None
+    if not text:
+        notice("ReportPortal launch log skipped", f"'{path}' is empty.")
+        return None
+    if len(text) > LAUNCH_LOG_LIMIT:
+        text = text[:LAUNCH_LOG_LIMIT] + f"\n\n[Cut at {LAUNCH_LOG_LIMIT} characters; the job summary has the full text.]"
+    return text
+
+
+def attach_launch_log(server: Server, launch_uuid: str, text: str, at: datetime) -> bool:
+    """Post the text as a log on the launch itself, which is a log entry without an item.
+
+    A failure is warned and does not stop the launch being finished.
+
+    Returns:
+        True when ReportPortal took the log.
+    """
+    body = {"launchUuid": launch_uuid, "time": epoch_millis(at), "level": "INFO", "message": text}
+    try:
+        server.request("POST", "/log/entry", body)
+    except REQUEST_ERRORS as error:
+        warn("ReportPortal launch log not attached", f"{describe(error)}. The tests were imported without it.")
+        return False
+    return True
+
+
+def import_results(server: Server, launch_uuid: str, results: list[JunitResult], launch_log: str | None = None) -> bool:
     """Replay test results into an existing ReportPortal launch through the REST API.
 
     ReportPortal's JUnit import plugin cannot be relied on, and a live run cannot hold a Teleport tunnel
@@ -668,6 +713,10 @@ def import_results(server: Server, launch_uuid: str, results: list[JunitResult])
         server: The ReportPortal project.
         launch_uuid: The launch to add the tests to, finished or not. It is finished again afterwards.
         results: The test executions to replay.
+        launch_log: Text to post as a log on the launch before it is finished, or None.
+
+    Returns:
+        True when the launch log was attached.
 
     Raises:
         Exception: A request failed. The launch is finished with the tests that arrived first, so it is
@@ -688,14 +737,17 @@ def import_results(server: Server, launch_uuid: str, results: list[JunitResult])
         with contextlib.suppress(OSError):
             finish_launch(server, opened.uuid, cursor, None)
         raise
+    attached = launch_log is not None and attach_launch_log(server, opened.uuid, launch_log, cursor)
     finish_launch(server, opened.uuid, cursor, launch_status(results, opened.failed, opened.passed))
+    return attached
 
 
 def import_launch() -> None:
     """Replay the job's JUnit files into the launch the start step created and record the outcome.
 
     Sets imported to true, or to false with a warning when the files held no tests. Any other failure is
-    reported by main, which also sets imported to false.
+    reported by main, which also sets imported to false. Attaches the launch-log-path file, when given, as a
+    log on the launch and sets launch-log-attached.
     """
     env = os.environ
     patterns = env["INPUT_JUNIT_PATHS"]
@@ -704,8 +756,10 @@ def import_launch() -> None:
         warn("ReportPortal import failed", f"No test cases found in the JUnit files matching '{patterns}'.")
         set_outputs({"imported": "false"})
         return
-    import_results(Server(env["ENDPOINT"], env["INPUT_PROJECT"], env["INPUT_API_KEY"]), env["INPUT_LAUNCH_UUID"], results)
-    set_outputs({"imported": "true"})
+    launch_log = read_launch_log(env.get("INPUT_LAUNCH_LOG_PATH", ""))
+    server = Server(env["ENDPOINT"], env["INPUT_PROJECT"], env["INPUT_API_KEY"])
+    attached = import_results(server, env["INPUT_LAUNCH_UUID"], results, launch_log)
+    set_outputs({"imported": "true", "launch-log-attached": str(attached).lower()})
 
 
 STEPS: dict[str, Callable[[], None]] = {"prepare": prepare, "wait": wait, "start": start, "finish": finish, "import": import_launch}
