@@ -72,10 +72,19 @@ Give the import step a text file in `launch-log-path` and it is posted as a log 
     launch-uuid: ${{ steps.reportportal.outputs.launch-uuid }}
     junit-paths: test-results/junit.xml
     launch-log-path: ${{ steps.report.outputs.ai-analysis-path }}
+    test-history-path: ${{ steps.report.outputs.test-history-spool-path }}
     api-key: ${{ secrets.REPORTPORTAL_API_KEY }}
 ```
 
 A missing or empty file (for example a passing run, which has no analysis) is skipped with a notice. If ReportPortal refuses the log, the step warns, still finishes the launch, and `imported` stays `true`; `launch-log-attached` says whether the log arrived.
+
+#### Attaching each failed test's AI annotation
+
+`test-history-path` takes the NDJSON spool `test-results-report` writes when it publishes test history. Each line carries the testcase's raw JUnit `classname` and `name` as `junit`, and a failed test the AI analysis annotated also carries `ai`, the same values Grafana gets as `test.history.ai.*`. After a test is replayed with status `FAILED`, the step looks up its exact `(classname, name)`, the key it already reads from the JUnit file (`classname` or `""`, `name` or `""`), and posts the annotation as an `INFO` log on that test item. Nothing is matched loosely: a name that differs in case, whitespace or a suffix gets nothing, and so does a passed or skipped test.
+
+The log starts with `AI failure analysis (<match_strategy>)`. `single_pattern` means the analysis found one run-wide pattern and applied it to every failure, not to this test specifically; `text_match` means the pattern matched this test's failure text. The annotation is `INFO` rather than `ERROR` so ReportPortal's auto-analysis and error filters keep working on the real failure text.
+
+A missing or unreadable spool, or a line that is not JSON, is a notice and the tests import as usual. A key that appears with two different annotations is skipped with a warning rather than guessed. A refused log is a warning and never stops the launch being finished; `ai-logs-attached` counts the annotations that arrived.
 
 ## Inputs
 
@@ -99,6 +108,7 @@ A missing or empty file (for example a passing run, which has no analysis) is sk
 | `health-path` | no | `/health` | Path that answers 200 when the app is reachable. |
 | `diag-port` | no | `57264` | Diagnostics port of the tunnel process. Differs from the Grafana tunnel's 57263 so both can run in one job. |
 | `junit-paths` | no | | Space-separated glob patterns of the JUnit files the job wrote, relative to the job's workspace and not to the `working-directory` input. In `finish` mode the action counts their test cases, compares the count with the launch and sets `complete`; empty skips the check. In `import` mode these are the files that are replayed. |
+| `test-history-path` | no | | With `import`, `test-results-report`'s NDJSON spool (`test-history-spool-path`). Each failed test with an exactly matching AI annotation gets it as a log. See [Attaching each failed test's AI annotation](#attaching-each-failed-tests-ai-annotation). |
 | `launch-log-path` | no | | With `import`, a text file to attach to the launch as a log before it is finished, such as `test-results-report`'s `ai-analysis-path`. A missing or empty file is skipped. See [Attaching a failure analysis to the launch](#attaching-a-failure-analysis-to-the-launch). |
 | `completeness-timeout` | no | `180` | Seconds the finish step waits for the launch to reach the expected count, a finite number of zero or more. It stops as soon as the count is reached, so a complete run pays nothing, and a launch that never reaches it makes the step wait the full timeout. ReportPortal processes results asynchronously, so the total can trail the end of the run. |
 
@@ -114,6 +124,7 @@ A missing or empty file (for example a passing run, which has no analysis) is sk
 | `reported-items` | Tests the launch held when checked. Empty when it could not be read. |
 | `expected-items` | Test cases counted in the JUnit files. |
 | `imported` | With `import`: `true` when the files were replayed into the launch, `false` when they could not be, including when they held no test cases. Empty in other modes. |
+| `ai-logs-attached` | With `import`: how many failed tests got their AI annotation from `test-history-path`. Empty when the import did not run or failed. |
 | `launch-log-attached` | With `import`: `true` when the `launch-log-path` file was attached to the launch, `false` when none was given, it was skipped or ReportPortal refused it. Empty when the import did not run or failed. |
 
 ## Conventions

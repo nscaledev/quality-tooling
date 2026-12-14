@@ -81,6 +81,10 @@ inputs:
     description: 'With mode import, a text file to attach to the launch as a log before it is finished, for example the failure analysis from test-results-report''s ai-analysis-path output. A missing or empty file is skipped. Text past 32,000 characters is cut.'
     required: false
     default: ''
+  test-history-path:
+    description: 'With mode import, the NDJSON spool from test-results-report (its test-history-spool-path output). Each failed test whose exact JUnit classname and name has an AI failure annotation in it gets that annotation as an INFO log. A missing or unreadable file is skipped with a notice.'
+    required: false
+    default: ''
   completeness-timeout:
     description: 'Seconds the finish step waits for the launch to reach the expected test count before reporting it incomplete.'
     required: false
@@ -114,6 +118,9 @@ outputs:
   launch-log-attached:
     description: '"true" when mode import attached the launch-log-path file to the launch, "false" when none was given, it was skipped or ReportPortal refused it. Empty when the import did not run or failed.'
     value: ${{ steps.import.outputs.launch-log-attached }}
+  ai-logs-attached:
+    description: 'With mode import, how many failed tests got their AI failure annotation from test-history-path as a log. Empty when the import did not run or failed.'
+    value: ${{ steps.import.outputs.ai-logs-attached }}
 
 runs:
   using: 'composite'
@@ -208,4 +215,5 @@ runs:
         INPUT_JUNIT_PATHS: ${{ inputs.junit-paths }}
         INPUT_LAUNCH_UUID: ${{ inputs.launch-uuid }}
         INPUT_LAUNCH_LOG_PATH: ${{ inputs.launch-log-path }}
+        INPUT_TEST_HISTORY_PATH: ${{ inputs.test-history-path }}
       run: python3 "$ACTION_PATH/scripts/reportportal.py" import

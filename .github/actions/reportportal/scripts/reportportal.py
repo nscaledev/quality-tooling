@@ -622,7 +622,108 @@ def reopen_launch(server: Server, launch_uuid: str, earliest_start: datetime) ->
     return OpenLaunch(uuid, max(earliest_start, started), int(executions.get("failed") or 0), int(executions.get("passed") or 0))
 
 
-def replay_result(server: Server, launch_uuid: str, suites: dict[str, str], result: JunitResult, start: datetime) -> datetime:
+# ReportPortal renders a log message as Markdown only when it starts with this marker.
+MARKDOWN_MODE = "!!!MARKDOWN_MODE!!!"
+# The annotation fields test-results-report writes to its spool, with the labels the log shows.
+AI_FIELDS = (
+    ("category", "Category"),
+    ("what_failed", "What failed"),
+    ("why_failed", "Why it failed"),
+    ("likely_reason", "Likely reason"),
+    ("next_check", "Next check"),
+)
+# A pattern the analysis applied to every failure in the run says nothing about this test in particular.
+MATCH_STRATEGY_NOTES = {"single_pattern": "run-wide pattern, not matched to this test specifically"}
+
+AIAnnotations = dict[tuple[str, str], dict[str, str]]
+
+
+def read_ai_annotations(path: str) -> AIAnnotations:
+    """Read the per-test AI failure annotations from a test-results-report spool.
+
+    Each NDJSON line that has both a junit key (the testcase's raw classname and name) and an ai object
+    is kept under that key, compared as exact strings, the same key read_junit gives a test. A key seen
+    with two different annotations is dropped rather than guessed. An unreadable file or line is a
+    notice, never a failed import: the tests are worth more than their annotations.
+
+    Args:
+        path: The spool, or empty when none was given.
+
+    Returns:
+        The annotations by (classname, name).
+    """
+    if not path:
+        return {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as error:
+        notice("ReportPortal AI annotations skipped", f"Cannot read '{path}': {describe(error)}.")
+        return {}
+    annotations: AIAnnotations = {}
+    conflicting: set[tuple[str, str]] = set()
+    unreadable = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            unreadable += 1
+            continue
+        junit = event.get("junit") if isinstance(event, dict) else None
+        ai = event.get("ai") if isinstance(event, dict) else None
+        if not (isinstance(junit, dict) and isinstance(ai, dict)):
+            continue
+        classname, name = junit.get("classname"), junit.get("name")
+        if not (isinstance(classname, str) and isinstance(name, str)):
+            continue
+        key = (classname, name)
+        fields = {field: str(value) for field, value in ai.items() if isinstance(value, str) and value}
+        if annotations.setdefault(key, fields) != fields:
+            conflicting.add(key)
+    if unreadable:
+        notice("ReportPortal AI annotations partly read", f"Skipped {unreadable} line(s) of '{path}' that are not JSON.")
+    for key in conflicting:
+        warn("ReportPortal AI annotation skipped", f"'{key[0]}::{key[1]}' has differing annotations in '{path}', so none is attached.")
+        del annotations[key]
+    return annotations
+
+
+def ai_log_message(annotation: Mapping[str, str]) -> str:
+    """Write an annotation as a compact Markdown log, saying how it was matched to the test."""
+    strategy = annotation.get("match_strategy", "")
+    note = MATCH_STRATEGY_NOTES.get(strategy)
+    header = f"AI failure analysis ({strategy}: {note})" if note else f"AI failure analysis ({strategy})" if strategy else "AI failure analysis"
+    lines = [f"**{header}**", ""] + [f"- **{label}:** {annotation[field]}" for field, label in AI_FIELDS if annotation.get(field)]
+    return MARKDOWN_MODE + "\n".join(lines)
+
+
+def attach_ai_log(server: Server, launch_uuid: str, item: str, annotation: Mapping[str, str], at: datetime) -> bool:
+    """Post a test's AI failure annotation as an INFO log on its item.
+
+    INFO, not ERROR or WARN: ReportPortal's auto-analysis and error filters read ERROR logs, which hold the
+    real failure text, and the annotation is a hypothesis about it, not another failure.
+
+    Returns:
+        True when ReportPortal took the log. A refusal is warned and never stops the import.
+    """
+    log = {"itemUuid": item, "launchUuid": launch_uuid, "time": epoch_millis(at), "level": "INFO", "message": ai_log_message(annotation)}
+    try:
+        server.request("POST", "/log/entry", log)
+    except REQUEST_ERRORS as error:
+        warn("ReportPortal AI annotation not attached", f"{describe(error)}. The test was imported without it.")
+        return False
+    return True
+
+
+def replay_result(
+    server: Server,
+    launch_uuid: str,
+    suites: dict[str, str],
+    result: JunitResult,
+    start: datetime,
+    annotations: AIAnnotations | None = None,
+) -> tuple[datetime, bool]:
     """Send one test, with its suite when new and its failure or skip text, and return when it ended.
 
     Args:
@@ -631,9 +732,10 @@ def replay_result(server: Server, launch_uuid: str, suites: dict[str, str], resu
         suites: The suite item uuids made so far by suite name, which this adds to.
         result: The test to send.
         start: When the test started.
+        annotations: AI failure annotations by exact (classname, name); a failed test with one gets it as a log.
 
     Returns:
-        When the test ended.
+        When the test ended, and whether an AI annotation was attached to it.
     """
     if result.suite not in suites:
         suite = {"name": result.suite, "type": "SUITE", "launchUuid": launch_uuid, "startTime": epoch_millis(start)}
@@ -645,11 +747,13 @@ def replay_result(server: Server, launch_uuid: str, suites: dict[str, str], resu
         level = "ERROR" if result.status == "FAILED" else "WARN"
         log = {"itemUuid": item, "launchUuid": launch_uuid, "time": epoch_millis(end), "level": level, "message": result.detail}
         server.request("POST", "/log/entry", log)
+    annotation = (annotations or {}).get((result.suite, result.name)) if result.status == "FAILED" else None
+    attached = annotation is not None and attach_ai_log(server, launch_uuid, item, annotation, end)
     finish: dict[str, Any] = {"launchUuid": launch_uuid, "endTime": epoch_millis(end), "status": result.status}
     if result.status == "SKIPPED":
         finish["issue"] = {"issueType": "NOT_ISSUE"}  # a skip is not a defect to investigate
     server.request("PUT", f"/item/{item}", finish)
-    return end
+    return end, attached
 
 
 def finish_launch(server: Server, launch_uuid: str, end: datetime, status: str | None) -> None:
@@ -702,7 +806,16 @@ def attach_launch_log(server: Server, launch_uuid: str, text: str, at: datetime)
     return True
 
 
-def import_results(server: Server, launch_uuid: str, results: list[JunitResult], launch_log: str | None = None) -> bool:
+class ImportOutcome(NamedTuple):
+    """What an import attached besides the tests."""
+
+    launch_log_attached: bool
+    ai_logs_attached: int
+
+
+def import_results(
+    server: Server, launch_uuid: str, results: list[JunitResult], launch_log: str | None = None, annotations: AIAnnotations | None = None
+) -> ImportOutcome:
     """Replay test results into an existing ReportPortal launch through the REST API.
 
     ReportPortal's JUnit import plugin cannot be relied on, and a live run cannot hold a Teleport tunnel
@@ -714,9 +827,10 @@ def import_results(server: Server, launch_uuid: str, results: list[JunitResult],
         launch_uuid: The launch to add the tests to, finished or not. It is finished again afterwards.
         results: The test executions to replay.
         launch_log: Text to post as a log on the launch before it is finished, or None.
+        annotations: AI failure annotations by exact (classname, name), attached to the matching failed tests.
 
     Returns:
-        True when the launch log was attached.
+        Whether the launch log was attached and how many AI annotations were.
 
     Raises:
         Exception: A request failed. The launch is finished with the tests that arrived first, so it is
@@ -727,9 +841,12 @@ def import_results(server: Server, launch_uuid: str, results: list[JunitResult],
     cursor = opened.start
     suites: dict[str, str] = {}
     ended: dict[str, datetime] = {}
+    ai_logs = 0
     try:
         for result in results:
-            cursor = ended[result.suite] = replay_result(server, opened.uuid, suites, result, cursor)
+            cursor, attached_ai = replay_result(server, opened.uuid, suites, result, cursor, annotations)
+            ended[result.suite] = cursor
+            ai_logs += attached_ai
         for suite, uuid in suites.items():
             server.request("PUT", f"/item/{uuid}", {"launchUuid": opened.uuid, "endTime": epoch_millis(ended[suite])})
     except Exception:
@@ -739,7 +856,7 @@ def import_results(server: Server, launch_uuid: str, results: list[JunitResult],
         raise
     attached = launch_log is not None and attach_launch_log(server, opened.uuid, launch_log, cursor)
     finish_launch(server, opened.uuid, cursor, launch_status(results, opened.failed, opened.passed))
-    return attached
+    return ImportOutcome(attached, ai_logs)
 
 
 def import_launch() -> None:
@@ -747,7 +864,8 @@ def import_launch() -> None:
 
     Sets imported to true, or to false with a warning when the files held no tests. Any other failure is
     reported by main, which also sets imported to false. Attaches the launch-log-path file, when given, as a
-    log on the launch and sets launch-log-attached.
+    log on the launch and sets launch-log-attached. Attaches the test-history-path spool's AI annotations to
+    the failed tests they exactly match and sets ai-logs-attached to how many were.
     """
     env = os.environ
     patterns = env["INPUT_JUNIT_PATHS"]
@@ -757,9 +875,12 @@ def import_launch() -> None:
         set_outputs({"imported": "false"})
         return
     launch_log = read_launch_log(env.get("INPUT_LAUNCH_LOG_PATH", ""))
+    annotations = read_ai_annotations(env.get("INPUT_TEST_HISTORY_PATH", ""))
     server = Server(env["ENDPOINT"], env["INPUT_PROJECT"], env["INPUT_API_KEY"])
-    attached = import_results(server, env["INPUT_LAUNCH_UUID"], results, launch_log)
-    set_outputs({"imported": "true", "launch-log-attached": str(attached).lower()})
+    outcome = import_results(server, env["INPUT_LAUNCH_UUID"], results, launch_log, annotations)
+    set_outputs(
+        {"imported": "true", "launch-log-attached": str(outcome.launch_log_attached).lower(), "ai-logs-attached": str(outcome.ai_logs_attached)}
+    )
 
 
 STEPS: dict[str, Callable[[], None]] = {"prepare": prepare, "wait": wait, "start": start, "finish": finish, "import": import_launch}
