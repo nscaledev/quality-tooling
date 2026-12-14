@@ -239,6 +239,8 @@ A failed test that the AI failure analysis annotated also carries `ai`, with exa
 
 (Other event fields omitted.) A testcase attribute holding a literal, unescaped tab or newline is kept as is here, while XML parsers such as Python's normalise it to a space, so such a test does not join; JUnit writers normally escape these characters as `&#10;`, which both sides read the same.
 
+The spool file is appended to, so it can hold lines from earlier report steps or runs; consumers filter on `run_id` and `run_attempt`. `testdata/spool-golden.ndjson` is the spool for `testdata/spool-golden-junit.xml` with a fixed analysis (`started_at` blanked). A Go test keeps it in step with this action, and the ReportPortal action's tests replay it, so a change to the key or the `ai` fields fails one side or the other. Regenerate it with `UPDATE_GOLDEN=1 go test ./...`.
+
 Legacy API posting remains available for compatibility by setting `test-history-publish-mode: api` with `test-history-api-url` and `test-history-token`, or by leaving `publish-test-history: auto` while providing `TEST_HISTORY_API_URL`.
 
 ### Grafana Enrichment Gate
