@@ -227,6 +227,18 @@ avg by (test_property_model) (
 )
 ```
 
+#### Spool join key and AI annotation
+
+Each spool line from a JUnit file also carries `junit`, the testcase's `classname` and `name` attributes exactly as written (a missing attribute is `""`; Ginkgo and Playwright events have no `junit`). Other tools join on it without fuzzy matching; the ReportPortal action's import keys its replayed tests the same way.
+
+A failed test that the AI failure analysis annotated also carries `ai`, with exactly the values sent as the `test.history.ai.*` OTLP attributes: both come from one computation, cleaned and truncated the same way. Passed and skipped tests, failures the analysis did not annotate, and runs without AI analysis have no `ai`. `match_strategy` is `single_pattern` when the analysis found one run-wide pattern and applied it to every failure, or `text_match` when a pattern matched this test's text.
+
+```json
+{"event_id":"…","test_id":"…","test_name":"fails[a b]","status":"failed","junit":{"classname":"pkg.mod","name":"fails[a b]"},"ai":{"category":"infra/external","what_failed":"File storage cleanup","why_failed":"Delete returned 404","likely_reason":"File storage cleanup raced after network deletion","next_check":"Check file-storage cleanup.","match_strategy":"single_pattern"}}
+```
+
+(Other event fields omitted.) A testcase attribute holding a literal, unescaped tab or newline is kept as is here, while XML parsers such as Python's normalise it to a space, so such a test does not join; JUnit writers normally escape these characters as `&#10;`, which both sides read the same.
+
 Legacy API posting remains available for compatibility by setting `test-history-publish-mode: api` with `test-history-api-url` and `test-history-token`, or by leaving `publish-test-history: auto` while providing `TEST_HISTORY_API_URL`.
 
 ### Grafana Enrichment Gate

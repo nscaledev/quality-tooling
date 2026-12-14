@@ -52,6 +52,26 @@ type TestHistoryEvent struct {
 	StartedAt   time.Time `json:"started_at"`
 
 	Properties []TestProperty `json:"properties,omitempty"`
+
+	// JUnit is the testcase's raw classname and name, for an exact join with other tools such as the
+	// ReportPortal import. Absent for formats other than JUnit.
+	JUnit *JUnitKey `json:"junit,omitempty"`
+	// AI is the failure annotation exported as the test.history.ai.* OTLP attributes, with the same
+	// values. Present only on a failed test the AI analysis annotated.
+	AI *TestHistoryAI `json:"ai,omitempty"`
+
+	// aiAnnotation is the untruncated annotation behind AI, which the OTLP body and failure category use.
+	aiAnnotation *testHistoryAIAnnotation
+}
+
+// TestHistoryAI holds a test's AI failure annotation as exported, already cleaned and truncated.
+type TestHistoryAI struct {
+	Category      string `json:"category,omitempty"`
+	WhatFailed    string `json:"what_failed,omitempty"`
+	WhyFailed     string `json:"why_failed,omitempty"`
+	LikelyReason  string `json:"likely_reason,omitempty"`
+	NextCheck     string `json:"next_check,omitempty"`
+	MatchStrategy string `json:"match_strategy,omitempty"`
 }
 
 type testHistoryContext struct {
@@ -120,6 +140,9 @@ func publishTestHistoryWithAI(ctx context.Context, config Config, current TestRu
 		return result
 	}
 
+	// Annotate once, so the spool and the OTLP payload carry the same AI values.
+	annotateTestHistoryEvents(events, aiAnalysis)
+
 	if config.TestHistoryOutputPath != "" {
 		if err := writeTestHistorySpool(config.TestHistoryOutputPath, events); err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("write spool: %v", err))
@@ -141,7 +164,7 @@ func publishTestHistoryWithAI(ctx context.Context, config Config, current TestRu
 			markTestHistoryShippingFailure(&result, "test-history OTLP endpoint is required for OTLP ingest; wrote spool only")
 			return result
 		}
-		if err := postTestHistoryEventsToOTLP(ctx, config, events, aiAnalysis); err != nil {
+		if err := postTestHistoryEventsToOTLP(ctx, config, events); err != nil {
 			markTestHistoryShippingFailure(&result, fmt.Sprintf("OTLP ingest failed: %v", err))
 			return result
 		}
@@ -261,6 +284,7 @@ func testHistoryEventsFromTestRun(run TestRun, context testHistoryContext, now t
 		event := newTestHistoryEvent(context, testID, test.Name, test.Status, test.RawState, test.Duration, attemptIndex, failureExcerpt(test), startedAt)
 		var dropped int
 		event.Properties, dropped = testHistoryProperties(test.Properties)
+		event.JUnit = test.JUnit
 		droppedProperties += dropped
 		events = append(events, event)
 	}
@@ -454,8 +478,8 @@ func postTestHistoryEventsToAPI(ctx context.Context, config Config, events []Tes
 	return lastErr
 }
 
-func postTestHistoryEventsToOTLP(ctx context.Context, config Config, events []TestHistoryEvent, aiAnalysis *AIAnalysis) error {
-	body, err := json.Marshal(testHistoryOTLPLogsPayload(events, aiAnalysis))
+func postTestHistoryEventsToOTLP(ctx context.Context, config Config, events []TestHistoryEvent) error {
+	body, err := json.Marshal(testHistoryOTLPLogsPayload(events))
 	if err != nil {
 		return fmt.Errorf("marshal OTLP logs: %w", err)
 	}
@@ -557,7 +581,8 @@ func writeTestHistoryOutputs(path string, result TestHistoryPublishResult) error
 	return nil
 }
 
-func testHistoryOTLPLogsPayload(events []TestHistoryEvent, aiAnalysis *AIAnalysis) map[string]any {
+// testHistoryOTLPLogsPayload builds the OTLP logs from events already annotated by annotateTestHistoryEvents.
+func testHistoryOTLPLogsPayload(events []TestHistoryEvent) map[string]any {
 	resourceAttributes := []map[string]any{
 		otlpStringAttribute("service.name", "test-results-report"),
 		otlpStringAttribute("service.namespace", "qa-tooling"),
@@ -581,9 +606,8 @@ func testHistoryOTLPLogsPayload(events []TestHistoryEvent, aiAnalysis *AIAnalysi
 	}
 
 	logRecords := make([]map[string]any, 0, len(events))
-	aiAnnotations := testHistoryAIAnnotations(aiAnalysis)
 	for _, event := range events {
-		logRecords = append(logRecords, testHistoryOTLPLogRecord(event, testHistoryAIAnnotationForEvent(event, aiAnnotations)))
+		logRecords = append(logRecords, testHistoryOTLPLogRecord(event))
 	}
 
 	return map[string]any{
@@ -612,7 +636,36 @@ type testHistoryAIAnnotation struct {
 	MatchStrategy string
 }
 
-func testHistoryOTLPLogRecord(event TestHistoryEvent, aiAnnotation *testHistoryAIAnnotation) map[string]any {
+// annotateTestHistoryEvents attaches each failed event's AI annotation, both untruncated and as exported.
+func annotateTestHistoryEvents(events []TestHistoryEvent, aiAnalysis *AIAnalysis) {
+	annotations := testHistoryAIAnnotations(aiAnalysis)
+	for index := range events {
+		annotation := testHistoryAIAnnotationForEvent(events[index], annotations)
+		events[index].aiAnnotation = annotation
+		events[index].AI = testHistoryExportedAI(annotation)
+	}
+}
+
+func testHistoryExportedAI(annotation *testHistoryAIAnnotation) *TestHistoryAI {
+	if annotation == nil {
+		return nil
+	}
+	return &TestHistoryAI{
+		Category:      otlpAIAttributeValue(annotation.Category, 80),
+		WhatFailed:    otlpAIAttributeValue(annotation.WhatFailed, 220),
+		WhyFailed:     otlpAIAttributeValue(annotation.WhyFailed, 300),
+		LikelyReason:  otlpAIAttributeValue(annotation.LikelyReason, 300),
+		NextCheck:     otlpAIAttributeValue(annotation.NextCheck, 300),
+		MatchStrategy: annotation.MatchStrategy,
+	}
+}
+
+func testHistoryOTLPLogRecord(event TestHistoryEvent) map[string]any {
+	aiAnnotation := event.aiAnnotation
+	ai := event.AI
+	if ai == nil {
+		ai = &TestHistoryAI{}
+	}
 	severityNumber, severityText := testHistoryOTLPSeverity(event.Status)
 	failureCategory := event.FailureCategory
 	if failureCategory == "" && aiAnnotation != nil {
@@ -640,12 +693,12 @@ func testHistoryOTLPLogRecord(event TestHistoryEvent, aiAnnotation *testHistoryA
 		otlpStringAttribute("test.history.failure_category", failureCategory),
 		otlpStringAttribute("test.history.failure_fingerprint", event.FailureFingerprint),
 		otlpStringAttribute("test.history.failure_message_excerpt", event.FailureMessageExcerpt),
-		otlpStringAttribute("test.history.ai.category", otlpAIAttributeValue(aiAnnotationValue(aiAnnotation, "category"), 80)),
-		otlpStringAttribute("test.history.ai.what_failed", otlpAIAttributeValue(aiAnnotationValue(aiAnnotation, "what_failed"), 220)),
-		otlpStringAttribute("test.history.ai.why_failed", otlpAIAttributeValue(aiAnnotationValue(aiAnnotation, "why_failed"), 300)),
-		otlpStringAttribute("test.history.ai.likely_reason", otlpAIAttributeValue(aiAnnotationValue(aiAnnotation, "likely_reason"), 300)),
-		otlpStringAttribute("test.history.ai.next_check", otlpAIAttributeValue(aiAnnotationValue(aiAnnotation, "next_check"), 300)),
-		otlpStringAttribute("test.history.ai.match_strategy", aiAnnotationValue(aiAnnotation, "match_strategy")),
+		otlpStringAttribute("test.history.ai.category", ai.Category),
+		otlpStringAttribute("test.history.ai.what_failed", ai.WhatFailed),
+		otlpStringAttribute("test.history.ai.why_failed", ai.WhyFailed),
+		otlpStringAttribute("test.history.ai.likely_reason", ai.LikelyReason),
+		otlpStringAttribute("test.history.ai.next_check", ai.NextCheck),
+		otlpStringAttribute("test.history.ai.match_strategy", ai.MatchStrategy),
 		otlpStringAttribute("test.history.artifact_url", event.ArtifactURL),
 		otlpStringAttribute("github.repository", event.Repo),
 		otlpStringAttribute("github.ref_name", event.Branch),
@@ -664,28 +717,6 @@ func testHistoryOTLPLogRecord(event TestHistoryEvent, aiAnnotation *testHistoryA
 		"body":                 map[string]any{"stringValue": testHistoryOTLPBody(event, aiAnnotation)},
 		"attributes":           compactOTLPAttributes(attributes),
 		"observedTimeUnixNano": fmt.Sprintf("%d", time.Now().UTC().UnixNano()),
-	}
-}
-
-func aiAnnotationValue(annotation *testHistoryAIAnnotation, field string) string {
-	if annotation == nil {
-		return ""
-	}
-	switch field {
-	case "category":
-		return annotation.Category
-	case "what_failed":
-		return annotation.WhatFailed
-	case "why_failed":
-		return annotation.WhyFailed
-	case "likely_reason":
-		return annotation.LikelyReason
-	case "next_check":
-		return annotation.NextCheck
-	case "match_strategy":
-		return annotation.MatchStrategy
-	default:
-		return ""
 	}
 }
 
