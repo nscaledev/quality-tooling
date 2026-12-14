@@ -495,6 +495,7 @@ The action emits counts and comparison values:
 - `recurring-skips`
 - `resolved-skips`
 - `slack-sent`
+- `ai-analysis-path`: a Markdown file with the AI failure analysis (the step summary's `## Test Failure Analysis` section), written to `RUNNER_TEMP` with a unique name. Empty when AI analysis is off, failed, timed out or produced nothing. Writing it never fails the report.
 - `test-history-enabled`
 - `test-history-publish-mode`
 - `test-history-shipping-status`

@@ -362,6 +362,9 @@ outputs:
   component-repo:
     description: 'Resolved tested service/component repository.'
     value: ${{ steps.report.outputs.component-repo }}
+  ai-analysis-path:
+    description: 'Path of a Markdown file holding the AI failure analysis, the same text as the step summary section, for later steps such as the ReportPortal import to attach. Empty when no analysis was produced.'
+    value: ${{ steps.report.outputs.ai-analysis-path }}
   test-history-enabled:
     description: 'true if test history publishing/spooling ran.'
     value: ${{ steps.report.outputs.test-history-enabled }}
