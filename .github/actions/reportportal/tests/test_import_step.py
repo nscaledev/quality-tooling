@@ -100,7 +100,13 @@ def stand_in() -> Iterator[StandIn]:
 
 
 def run_import(
-    tmp_path: Path, endpoint: str, junit: str, launch_log_path: str = "", test_history_path: str = "", run: dict[str, str] | None = None
+    tmp_path: Path,
+    endpoint: str,
+    junit: str,
+    launch_log_path: str = "",
+    test_history_path: str = "",
+    run: dict[str, str] | None = None,
+    shared: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
     """Run the import step as the action does, on a JUnit file with the given content."""
     results = tmp_path / "hardware.xml"
@@ -118,6 +124,7 @@ def run_import(
         "INPUT_LAUNCH_LOG_PATH": launch_log_path,
         "INPUT_TEST_HISTORY_PATH": test_history_path,
         **(THIS_RUN if run is None else run),
+        **(shared or {}),  # what test-results-report shared through GITHUB_ENV earlier in the job
     }
     process = subprocess.run(
         [sys.executable, str(SCRIPT), "import"], env=environment, cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False
@@ -519,3 +526,72 @@ def test_a_refused_annotation_log_still_finishes_the_launch(tmp_path: Path, stan
     assert (outputs["imported"], outputs["ai-logs-attached"]) == ("true", "0")
     assert "::warning title=ReportPortal AI annotation not attached::" in process.stdout
     assert next(s for s in stand_in.sent if s.path.endswith(f"/{LAUNCH}/finish")).body["status"] == "FAILED"
+
+
+def finish_of(sent: list[Sent], step_name: str) -> dict[str, Any]:
+    """The finish request body of the test item with this name."""
+    item = item_named(sent, step_name)
+    return next(s.body for s in sent if s.method == "PUT" and s.path.endswith(f"/item/{item}") and "status" in s.body)
+
+
+@pytest.mark.parametrize(
+    ("category", "locator"),
+    [("code/core logic", "pb001"), ("test/false failure", "ab001"), ("infra/external", "si001"), ("configuration", "si001"), (" Infra/External ", "si001")],
+)
+def test_a_failed_test_is_filed_under_the_defect_type_its_ai_category_names(tmp_path: Path, stand_in: StandIn, category: str, locator: str) -> None:
+    """Given a failed test whose annotation category names an owner, it is finished with that defect type, marked auto-analysed."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt", ai={**ADOPT_AI, "category": category}))
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+
+    # Assert
+    issue = finish_of(stand_in.sent, "test_adopt::test_adopt")["issue"]
+    assert (issue["issueType"], issue["autoAnalyzed"]) == (locator, True)
+    assert category.strip() in issue["comment"]
+    assert outputs["ai-defects-set"] == "1"
+    assert "Defect types set from the AI analysis: 1." in process.stdout
+
+
+@pytest.mark.parametrize("categories", [["unknown/mixed"], ["skipped"], [""], ["infra/external", "code/core logic"]])
+def test_an_unowned_or_disputed_category_leaves_the_test_to_investigate(tmp_path: Path, stand_in: StandIn, categories: list[str]) -> None:
+    """Given annotations whose category names no owner, or that disagree, the test keeps no issue so ReportPortal files it To Investigate; the logs still attach."""
+    # Arrange
+    events = [spool_event("test_adopt", "test_adopt", ai={**ADOPT_AI, "category": category, "why_failed": f"reason {index}"}) for index, category in enumerate(categories)]
+    spool = write_spool(tmp_path, *events)
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+
+    # Assert
+    assert "issue" not in finish_of(stand_in.sent, "test_adopt::test_adopt")
+    assert (outputs["ai-logs-attached"], outputs["ai-defects-set"]) == (str(len(categories)), "0")
+
+
+def test_paths_shared_by_test_results_report_are_used_when_the_inputs_are_empty(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given no path inputs but the analysis and spool test-results-report shared in the job, both are attached."""
+    # Arrange
+    analysis = tmp_path / "analysis.md"
+    analysis.write_text("## Failure analysis")
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"))
+    shared = {"TEST_RESULTS_REPORT_AI_ANALYSIS_PATH": str(analysis), "TEST_RESULTS_REPORT_SPOOL_PATH": spool}
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, shared=shared)
+
+    # Assert
+    assert (outputs["launch-log-attached"], outputs["ai-logs-attached"], outputs["ai-defects-set"]) == ("true", "1", "1")
+
+
+def test_explicit_path_inputs_win_over_the_shared_ones(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given both a path input and a shared path, the input is used."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"))
+    shared = {"TEST_RESULTS_REPORT_SPOOL_PATH": str(tmp_path / "missing.ndjson")}
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool, shared=shared)
+
+    # Assert
+    assert outputs["ai-logs-attached"] == "1"

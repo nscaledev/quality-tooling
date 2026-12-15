@@ -78,11 +78,11 @@ inputs:
     required: false
     default: ''
   launch-log-path:
-    description: 'With mode import, a text file to attach to the launch as a log before it is finished, for example the failure analysis from test-results-report''s ai-analysis-path output. A missing or empty file is skipped. Text past 32,000 characters is cut.'
+    description: 'With mode import, a text file to attach to the launch as a log before it is finished, for example the failure analysis from test-results-report''s ai-analysis-path output. A missing or empty file is skipped. Text past 32,000 characters is cut. Empty uses the file test-results-report shared earlier in the same job, if any.'
     required: false
     default: ''
   test-history-path:
-    description: 'With mode import, the NDJSON spool from test-results-report (its test-history-spool-path output). Only lines of this run (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT) are used. Each failed test whose exact JUnit classname and name has AI failure annotations in it gets each distinct one as an INFO log. A missing or unreadable file is skipped with a notice.'
+    description: 'With mode import, the NDJSON spool from test-results-report (its test-history-spool-path output). Only lines of this run (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT) are used. Each failed test whose exact JUnit classname and name has AI failure annotations in it gets each distinct one as an INFO log. When all of a failed test''s annotations have a category that names a defect type (code/core logic: Product Bug; test/false failure: Automation Bug; infra/external or configuration: System Issue), the test is filed under it, marked auto-analysed. A missing or unreadable file is skipped with a notice. Empty uses the spool test-results-report shared earlier in the same job, if any.'
     required: false
     default: ''
   completeness-timeout:
@@ -121,6 +121,9 @@ outputs:
   ai-logs-attached:
     description: 'With mode import, how many AI failure annotation logs from test-history-path were attached to failed tests. Empty when the import did not run or failed.'
     value: ${{ steps.import.outputs.ai-logs-attached }}
+  ai-defects-set:
+    description: 'With mode import, how many failed tests were filed under the defect type their AI annotation category names. Empty when the import did not run or failed.'
+    value: ${{ steps.import.outputs.ai-defects-set }}
 
 runs:
   using: 'composite'

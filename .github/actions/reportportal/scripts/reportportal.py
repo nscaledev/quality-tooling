@@ -635,6 +635,10 @@ AI_FIELDS = (
 # A pattern the analysis applied to every failure in the run says nothing about this test in particular.
 MATCH_STRATEGY_NOTES = {"single_pattern": "run-wide pattern, not matched to this test specifically"}
 
+# The AI analysis category that names who fixes a failure, as ReportPortal's default defect type. A
+# category with no clear owner (unknown/mixed) leaves the test To Investigate.
+AI_DEFECT_TYPES = {"code/core logic": "pb001", "test/false failure": "ab001", "infra/external": "si001", "configuration": "si001"}
+
 AIAnnotations = dict[tuple[str, str], list[dict[str, str]]]
 
 
@@ -735,6 +739,19 @@ def attach_ai_log(server: Server, launch_uuid: str, item: str, annotation: Mappi
     return True
 
 
+def ai_issue(annotations: list[dict[str, str]]) -> dict[str, Any] | None:
+    """Return the defect a failed test is filed under when all its AI annotations agree on a category that names one.
+
+    It is marked auto-analysed, so ReportPortal shows it came from analysis and a person can change it.
+    Annotations that disagree, or a category without a defect type, leave the test To Investigate.
+    """
+    locators = {AI_DEFECT_TYPES.get(annotation.get("category", "").strip().lower()) for annotation in annotations}
+    if len(locators) != 1 or None in locators:
+        return None
+    category = annotations[0]["category"].strip()
+    return {"issueType": locators.pop(), "autoAnalyzed": True, "comment": f"Set from the AI failure analysis category '{category}'; its log on this test has the reasoning."}
+
+
 def replay_result(
     server: Server,
     launch_uuid: str,
@@ -742,7 +759,7 @@ def replay_result(
     result: JunitResult,
     start: datetime,
     annotations: AIAnnotations | None = None,
-) -> tuple[datetime, int]:
+) -> tuple[datetime, int, bool]:
     """Send one test, with its suite when new and its failure or skip text, and return when it ended.
 
     Args:
@@ -754,7 +771,7 @@ def replay_result(
         annotations: AI failure annotations by exact (classname, name); a failed test gets each of its own as a log.
 
     Returns:
-        When the test ended, and how many AI annotations were attached to it.
+        When the test ended, how many AI annotations were attached to it, and whether its defect type was set from them.
     """
     if result.suite not in suites:
         suite = {"name": result.suite, "type": "SUITE", "launchUuid": launch_uuid, "startTime": epoch_millis(start)}
@@ -769,10 +786,13 @@ def replay_result(
     matched = (annotations or {}).get((result.suite, result.name), []) if result.status == "FAILED" else []
     attached = sum(attach_ai_log(server, launch_uuid, item, annotation, end) for annotation in matched)
     finish: dict[str, Any] = {"launchUuid": launch_uuid, "endTime": epoch_millis(end), "status": result.status}
+    issue = ai_issue(matched) if matched else None
     if result.status == "SKIPPED":
         finish["issue"] = {"issueType": "NOT_ISSUE"}  # a skip is not a defect to investigate
+    elif issue is not None:
+        finish["issue"] = issue
     server.request("PUT", f"/item/{item}", finish)
-    return end, attached
+    return end, attached, issue is not None
 
 
 def finish_launch(server: Server, launch_uuid: str, end: datetime, status: str | None) -> None:
@@ -830,6 +850,7 @@ class ImportOutcome(NamedTuple):
 
     launch_log_attached: bool
     ai_logs_attached: int
+    ai_defects_set: int
 
 
 def import_results(
@@ -849,7 +870,7 @@ def import_results(
         annotations: AI failure annotations by exact (classname, name), attached to the matching failed tests.
 
     Returns:
-        Whether the launch log was attached and how many AI annotations were.
+        Whether the launch log was attached, how many AI annotations were, and how many tests got their defect type from them.
 
     Raises:
         Exception: A request failed. The launch is finished with the tests that arrived first, so it is
@@ -860,12 +881,13 @@ def import_results(
     cursor = opened.start
     suites: dict[str, str] = {}
     ended: dict[str, datetime] = {}
-    ai_logs = 0
+    ai_logs = ai_defects = 0
     try:
         for result in results:
-            cursor, attached_ai = replay_result(server, opened.uuid, suites, result, cursor, annotations)
+            cursor, attached_ai, defect_set = replay_result(server, opened.uuid, suites, result, cursor, annotations)
             ended[result.suite] = cursor
             ai_logs += attached_ai
+            ai_defects += defect_set
         for suite, uuid in suites.items():
             server.request("PUT", f"/item/{uuid}", {"launchUuid": opened.uuid, "endTime": epoch_millis(ended[suite])})
     except Exception:
@@ -875,7 +897,7 @@ def import_results(
         raise
     attached = launch_log is not None and attach_launch_log(server, opened.uuid, launch_log, cursor)
     finish_launch(server, opened.uuid, cursor, launch_status(results, opened.failed, opened.passed))
-    return ImportOutcome(attached, ai_logs)
+    return ImportOutcome(attached, ai_logs, ai_defects)
 
 
 def import_launch() -> None:
@@ -884,7 +906,10 @@ def import_launch() -> None:
     Sets imported to true, or to false with a warning when the files held no tests. Any other failure is
     reported by main, which also sets imported to false. Attaches the launch-log-path file, when given, as a
     log on the launch and sets launch-log-attached. Attaches this run's AI annotations from the test-history-path
-    spool to the failed tests they exactly match and sets ai-logs-attached to how many were.
+    spool to the failed tests they exactly match and sets ai-logs-attached to how many were, and
+    ai-defects-set to how many of those tests were filed under the defect type their category names.
+    Each path input falls back to the one test-results-report shared earlier in the job, so a workflow
+    that runs it first needs no wiring.
     """
     env = os.environ
     patterns = env["INPUT_JUNIT_PATHS"]
@@ -893,13 +918,22 @@ def import_launch() -> None:
         warn("ReportPortal import failed", f"No test cases found in the JUnit files matching '{patterns}'.")
         set_outputs({"imported": "false"})
         return
-    launch_log = read_launch_log(env.get("INPUT_LAUNCH_LOG_PATH", ""))
-    spool = env.get("INPUT_TEST_HISTORY_PATH", "")
+    launch_log = read_launch_log(env.get("INPUT_LAUNCH_LOG_PATH") or env.get("TEST_RESULTS_REPORT_AI_ANALYSIS_PATH", ""))
+    spool = env.get("INPUT_TEST_HISTORY_PATH") or env.get("TEST_RESULTS_REPORT_SPOOL_PATH", "")
     annotations = read_ai_annotations(spool, current_run(env)) if spool else {}
     server = Server(env["ENDPOINT"], env["INPUT_PROJECT"], env["INPUT_API_KEY"])
     outcome = import_results(server, env["INPUT_LAUNCH_UUID"], results, launch_log, annotations)
+    print(
+        f"Imported {len(results)} tests. Launch log attached: {str(outcome.launch_log_attached).lower()}."
+        f" AI logs attached: {outcome.ai_logs_attached}. Defect types set from the AI analysis: {outcome.ai_defects_set}."
+    )
     set_outputs(
-        {"imported": "true", "launch-log-attached": str(outcome.launch_log_attached).lower(), "ai-logs-attached": str(outcome.ai_logs_attached)}
+        {
+            "imported": "true",
+            "launch-log-attached": str(outcome.launch_log_attached).lower(),
+            "ai-logs-attached": str(outcome.ai_logs_attached),
+            "ai-defects-set": str(outcome.ai_defects_set),
+        }
     )
 
 

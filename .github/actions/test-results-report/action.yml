@@ -1448,6 +1448,18 @@ runs:
         cd "${ACTION_PATH}"
         go run .
 
+    - name: Share the AI analysis and spool paths with later steps
+      if: ${{ always() && (steps.report.outputs.ai-analysis-path != '' || steps.report.outputs.test-history-spool-path != '') }}
+      shell: bash
+      env:
+        AI_ANALYSIS_PATH: ${{ steps.report.outputs.ai-analysis-path }}
+        SPOOL_PATH: ${{ steps.report.outputs.test-history-spool-path }}
+      run: |
+        # The reportportal action's import reads these when its own path inputs are empty.
+        [ -n "$AI_ANALYSIS_PATH" ] && echo "TEST_RESULTS_REPORT_AI_ANALYSIS_PATH=$AI_ANALYSIS_PATH" >> "$GITHUB_ENV"
+        [ -n "$SPOOL_PATH" ] && echo "TEST_RESULTS_REPORT_SPOOL_PATH=$SPOOL_PATH" >> "$GITHUB_ENV"
+        exit 0
+
     - name: Upload test history retry spool
       id: test-history-upload-spool
       if: ${{ always() && steps.report.outputs.test-history-enabled == 'true' && steps.report.outputs.test-history-events != '0' && steps.report.outputs.test-history-spool-path != '' && (steps.test-history-resolve.outputs.upload-spool == 'always' || (steps.test-history-resolve.outputs.upload-spool == 'on-failure' && steps.report.outputs.test-history-shipping-status == 'failed')) }}
