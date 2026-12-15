@@ -102,7 +102,7 @@ When every annotation of a failed test has a category that names an owner, the t
 | `test/false failure` | Automation Bug |
 | `infra/external`, `configuration` | System Issue |
 
-`unknown/mixed`, any other category, or annotations that disagree leave the test To Investigate. `ai-defects-set` counts the tests that were filed this way. The import log line reports the launch log, the AI logs and the defect types it set, so a run can be checked without opening ReportPortal.
+`unknown/mixed`, any other category, or annotations with different categories (even two that map to the same defect type) leave the test To Investigate. `ai-defects-set` counts the tests that were filed this way. The import log line reports the launch log, the AI logs and the defect types it set, so a run can be checked without opening ReportPortal.
 
 ## Inputs
 

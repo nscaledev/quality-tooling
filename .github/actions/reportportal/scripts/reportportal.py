@@ -745,11 +745,14 @@ def ai_issue(annotations: list[dict[str, str]]) -> dict[str, Any] | None:
     It is marked auto-analysed, so ReportPortal shows it came from analysis and a person can change it.
     Annotations that disagree, or a category without a defect type, leave the test To Investigate.
     """
-    locators = {AI_DEFECT_TYPES.get(annotation.get("category", "").strip().lower()) for annotation in annotations}
-    if len(locators) != 1 or None in locators:
+    categories = {annotation.get("category", "").strip().lower() for annotation in annotations}
+    if len(categories) != 1:
+        return None  # two categories disagree on the cause, even when they share a defect type
+    (category,) = categories
+    locator = AI_DEFECT_TYPES.get(category)
+    if locator is None:
         return None
-    category = annotations[0]["category"].strip()
-    return {"issueType": locators.pop(), "autoAnalyzed": True, "comment": f"Set from the AI failure analysis category '{category}'; its log on this test has the reasoning."}
+    return {"issueType": locator, "autoAnalyzed": True, "comment": f"Set from the AI failure analysis category '{category}'; its log on this test has the reasoning."}
 
 
 def replay_result(

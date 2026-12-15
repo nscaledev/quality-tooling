@@ -549,12 +549,12 @@ def test_a_failed_test_is_filed_under_the_defect_type_its_ai_category_names(tmp_
     # Assert
     issue = finish_of(stand_in.sent, "test_adopt::test_adopt")["issue"]
     assert (issue["issueType"], issue["autoAnalyzed"]) == (locator, True)
-    assert category.strip() in issue["comment"]
+    assert category.strip().lower() in issue["comment"]
     assert outputs["ai-defects-set"] == "1"
     assert "Defect types set from the AI analysis: 1." in process.stdout
 
 
-@pytest.mark.parametrize("categories", [["unknown/mixed"], ["skipped"], [""], ["infra/external", "code/core logic"]])
+@pytest.mark.parametrize("categories", [["unknown/mixed"], ["skipped"], [""], ["infra/external", "code/core logic"], ["infra/external", "configuration"]])
 def test_an_unowned_or_disputed_category_leaves_the_test_to_investigate(tmp_path: Path, stand_in: StandIn, categories: list[str]) -> None:
     """Given annotations whose category names no owner, or that disagree, the test keeps no issue so ReportPortal files it To Investigate; the logs still attach."""
     # Arrange
@@ -595,3 +595,26 @@ def test_explicit_path_inputs_win_over_the_shared_ones(tmp_path: Path, stand_in:
 
     # Assert
     assert outputs["ai-logs-attached"] == "1"
+
+
+def test_an_empty_shared_path_means_none_even_after_an_earlier_report(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a later report in the job that shared empty paths, nothing from an earlier report is attached."""
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, shared={"TEST_RESULTS_REPORT_AI_ANALYSIS_PATH": "", "TEST_RESULTS_REPORT_SPOOL_PATH": ""})
+
+    # Assert
+    assert (outputs["launch-log-attached"], outputs["ai-logs-attached"]) == ("false", "0")
+
+
+def test_a_run_without_any_ai_files_imports_exactly_as_before(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given no path inputs and nothing shared by test-results-report, as for a job that never ran it or a passing run, the import sends no AI logs, no launch log and no AI defect type, and prints no AI notices."""
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN)
+
+    # Assert
+    assert process.returncode == 0
+    assert (outputs["imported"], outputs["launch-log-attached"], outputs["ai-logs-attached"], outputs["ai-defects-set"]) == ("true", "false", "0", "0")
+    assert [s for s in stand_in.sent if s.path.endswith("/log/entry") and s.body.get("level") == "INFO"] == []
+    assert "issue" not in finish_of(stand_in.sent, "test_adopt::test_adopt")
+    assert finish_of(stand_in.sent, "test_firmware::test_firmware")["issue"] == {"issueType": "NOT_ISSUE"}
+    assert "::notice" not in process.stdout and "::warning" not in process.stdout
