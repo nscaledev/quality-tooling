@@ -18,6 +18,10 @@ import reportportal as rp
 from github_outputs import read_outputs
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "reportportal.py"
+# test-results-report's golden spool and the JUnit file it was built from, which its Go tests keep current.
+GOLDEN = Path(__file__).resolve().parents[2] / "test-results-report" / "testdata"
+# The workflow run the import step runs in, unless a test says otherwise.
+THIS_RUN = {"GITHUB_RUN_ID": "1001", "GITHUB_RUN_ATTEMPT": "1"}
 LAUNCH = "finished-launch"
 
 # A hardware run: one pass, one failure, one test whose setup and teardown both error, and one skip.
@@ -43,6 +47,8 @@ class StandIn(NamedTuple):
     sent: list[Sent]
     held: dict[str, int]  # the failed and passed tests the launch held before the replay
     reject_items: dict[str, bool]
+    reject_launch_log: dict[str, bool]
+    reject_ai_logs: dict[str, bool]
 
 
 @pytest.fixture
@@ -51,6 +57,8 @@ def stand_in() -> Iterator[StandIn]:
     sent: list[Sent] = []
     held = {"failed": 0, "passed": 0}
     reject_items = {"on": False}
+    reject_launch_log = {"on": False}
+    reject_ai_logs = {"on": False}
     counter = iter(range(1, 1000))
 
     class Handler(BaseHTTPRequestHandler):
@@ -68,7 +76,10 @@ def stand_in() -> Iterator[StandIn]:
         def _write(self) -> None:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
             sent.append(Sent(self.command, self.path, body))
-            if reject_items["on"] and self.command == "POST" and "/item" in self.path:
+            item_refused = reject_items["on"] and self.command == "POST" and "/item" in self.path
+            launch_log_refused = reject_launch_log["on"] and self.path.endswith("/log/entry") and "itemUuid" not in body
+            ai_log_refused = reject_ai_logs["on"] and self.path.endswith("/log/entry") and body.get("level") == "INFO" and "itemUuid" in body
+            if item_refused or launch_log_refused or ai_log_refused:
                 self._answer(500, {})
             else:
                 # A rerun answers with the launch it reopened, not a new one.
@@ -82,13 +93,15 @@ def stand_in() -> Iterator[StandIn]:
     server = HTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    yield StandIn(f"http://127.0.0.1:{server.server_port}", sent, held, reject_items)
+    yield StandIn(f"http://127.0.0.1:{server.server_port}", sent, held, reject_items, reject_launch_log, reject_ai_logs)
     server.shutdown()
     server.server_close()
     thread.join()
 
 
-def run_import(tmp_path: Path, endpoint: str, junit: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+def run_import(
+    tmp_path: Path, endpoint: str, junit: str, launch_log_path: str = "", test_history_path: str = "", run: dict[str, str] | None = None
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
     """Run the import step as the action does, on a JUnit file with the given content."""
     results = tmp_path / "hardware.xml"
     results.write_text(junit)
@@ -102,6 +115,9 @@ def run_import(tmp_path: Path, endpoint: str, junit: str) -> tuple[subprocess.Co
         "INPUT_API_KEY": "k",
         "INPUT_JUNIT_PATHS": str(results),
         "INPUT_LAUNCH_UUID": LAUNCH,
+        "INPUT_LAUNCH_LOG_PATH": launch_log_path,
+        "INPUT_TEST_HISTORY_PATH": test_history_path,
+        **(THIS_RUN if run is None else run),
     }
     process = subprocess.run(
         [sys.executable, str(SCRIPT), "import"], env=environment, cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False
@@ -212,3 +228,294 @@ def test_a_file_without_test_cases_is_a_lost_run_and_leaves_the_launch_alone(tmp
     assert outputs["imported"] == "false"
     assert "No test cases found" in process.stdout
     assert stand_in.sent == []
+
+
+def launch_logs(sent: list[Sent]) -> list[Sent]:
+    """The logs posted on the launch itself, which carry no item."""
+    return [s for s in sent if s.path.endswith("/log/entry") and "itemUuid" not in s.body]
+
+
+def test_the_launch_log_file_is_posted_on_the_launch_before_it_is_finished(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a failure analysis file, when the run is replayed, its text is posted as a log on the reopened launch with no item, before the launch is finished."""
+    # Arrange
+    analysis = tmp_path / "analysis.md"
+    analysis.write_text("## Test Failure Analysis\nSLURM adopt failed on every node.\n")
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, str(analysis))
+
+    # Assert
+    assert process.returncode == 0
+    assert (outputs["imported"], outputs["launch-log-attached"]) == ("true", "true")
+    [log] = launch_logs(stand_in.sent)
+    assert (log.body["launchUuid"], log.body["level"]) == (LAUNCH, "INFO")
+    assert log.body["message"] == rp.MARKDOWN_MODE + "## Test Failure Analysis\nSLURM adopt failed on every node."
+    finish = next(i for i, s in enumerate(stand_in.sent) if s.path.endswith(f"/{LAUNCH}/finish"))
+    assert stand_in.sent.index(log) < finish
+
+
+@pytest.mark.parametrize("content", [None, "  \n"], ids=["missing", "empty"])
+def test_a_missing_or_empty_launch_log_file_is_skipped_and_the_tests_are_still_imported(
+    tmp_path: Path, stand_in: StandIn, content: str | None
+) -> None:
+    """Given a launch-log-path that does not exist or holds only whitespace, such as a passing run with no analysis, the tests are imported and no launch log is sent."""
+    # Arrange
+    analysis = tmp_path / "analysis.md"
+    if content is not None:
+        analysis.write_text(content)
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, str(analysis))
+
+    # Assert
+    assert (outputs["imported"], outputs["launch-log-attached"]) == ("true", "false")
+    assert "::notice title=ReportPortal launch log skipped::" in process.stdout
+    assert launch_logs(stand_in.sent) == []
+
+
+def test_a_refused_launch_log_is_warned_and_the_launch_is_still_finished(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given ReportPortal refusing the launch log, the step warns, still finishes the launch with its status, and reports the tests as imported."""
+    # Arrange
+    stand_in.reject_launch_log["on"] = True
+    analysis = tmp_path / "analysis.md"
+    analysis.write_text("analysis")
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, str(analysis))
+
+    # Assert
+    assert process.returncode == 0
+    assert (outputs["imported"], outputs["launch-log-attached"]) == ("true", "false")
+    assert "::warning title=ReportPortal launch log not attached::" in process.stdout
+    assert next(s for s in stand_in.sent if s.path.endswith(f"/{LAUNCH}/finish")).body["status"] == "FAILED"
+
+
+def test_a_long_launch_log_is_cut_with_a_note(tmp_path: Path) -> None:
+    """Given a file longer than the limit, the text read for the launch log stops at the limit and says where the full text is."""
+    # Arrange
+    analysis = tmp_path / "analysis.md"
+    analysis.write_text("x" * (rp.LAUNCH_LOG_LIMIT + 10))
+
+    # Act
+    text = rp.read_launch_log(str(analysis))
+
+    # Assert
+    assert text is not None
+    body, note = text.split("\n\n", 1)
+    assert body == "x" * rp.LAUNCH_LOG_LIMIT
+    assert "job summary has the full text" in note
+
+
+# A test-results-report spool annotation, as the spool writes it for a failed test.
+ADOPT_AI = {
+    "category": "infra/external",
+    "what_failed": "Slurm adopt",
+    "why_failed": "SLURM_ADOPT_FAILED",
+    "likely_reason": "The node was still draining",
+    "next_check": "Check the node's drain state.",
+    "match_strategy": "single_pattern",
+}
+
+
+def write_spool(tmp_path: Path, *events: dict[str, Any]) -> str:
+    """Write NDJSON spool lines, one per event, and return the file's path."""
+    spool = tmp_path / "events.ndjson"
+    spool.write_text("".join(json.dumps(event) + "\n" for event in events))
+    return str(spool)
+
+
+def spool_event(
+    classname: str, name: str, ai: dict[str, str] | None = ADOPT_AI, status: str = "failed", run_id: str = "1001", run_attempt: int = 1
+) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "test_id": f"{classname}::{name}",
+        "status": status,
+        "junit": {"classname": classname, "name": name},
+    }
+    if ai is not None:
+        event["ai"] = ai
+    return event
+
+
+def ai_logs(sent: list[Sent]) -> list[dict[str, Any]]:
+    return [s.body for s in sent if s.path.endswith("/log/entry") and s.body.get("level") == "INFO" and "itemUuid" in s.body]
+
+
+def item_named(sent: list[Sent], step_name: str) -> str:
+    """The uuid of the test item with this name: the one its finish request, the next status PUT after it was made, names."""
+    made = next(index for index, s in enumerate(sent) if s.method == "POST" and s.body.get("name") == step_name)
+    finish = next(s for s in sent[made:] if s.method == "PUT" and "/item/" in s.path and "status" in s.body)
+    return finish.path.rsplit("/", 1)[1]
+
+
+def test_a_failed_test_gets_the_ai_annotation_with_its_exact_junit_key(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a spool annotation keyed by the failed test's exact classname and name, it is posted as an INFO Markdown log on that test's item, saying the pattern is run-wide."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"), spool_event("test_enrol", "test_enrol", ai=None, status="passed"))
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+
+    # Assert
+    assert process.returncode == 0
+    assert (outputs["imported"], outputs["ai-logs-attached"]) == ("true", "1")
+    [log] = ai_logs(stand_in.sent)
+    assert log["itemUuid"] == item_named(stand_in.sent, "test_adopt::test_adopt")
+    assert log["launchUuid"] == LAUNCH
+    message = log["message"]
+    assert message.startswith(rp.MARKDOWN_MODE + "**AI failure analysis (single_pattern: run-wide pattern, not matched to this test specifically)**")
+    for label, value in [("Category", "infra/external"), ("Likely reason", "The node was still draining"), ("Next check", "Check the node's drain state.")]:
+        assert f"- **{label}:** {value}" in message
+    failure = next(s.body for s in stand_in.sent if s.body.get("level") == "ERROR" and s.body.get("itemUuid") == log["itemUuid"])
+    assert log["time"] == failure["time"] + 1  # sorts after the failure it explains
+
+
+@pytest.mark.parametrize(
+    ("classname", "name"),
+    [("Test_adopt", "test_adopt"), ("test_adopt", "test_adopt "), ("test_adopt", " test_adopt"), ("test_adopt", "test_adopt[1]"), ("", "test_adopt")],
+)
+def test_a_near_miss_key_attaches_nothing(tmp_path: Path, stand_in: StandIn, classname: str, name: str) -> None:
+    """Given an annotation whose key differs from the failed test's by case, whitespace, a suffix or the classname, nothing is attached: there is no fuzzy matching."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event(classname, name))
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+
+    # Assert
+    assert outputs["ai-logs-attached"] == "0"
+    assert ai_logs(stand_in.sent) == []
+
+
+def test_a_passed_or_skipped_test_never_gets_an_annotation(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given annotations keyed by a passed and a skipped test, nothing is attached, because only a failure is explained."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_enrol", "test_enrol"), spool_event("test_firmware", "test_firmware"))
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+
+    # Assert
+    assert outputs["ai-logs-attached"] == "0"
+    assert ai_logs(stand_in.sent) == []
+
+
+def test_a_missing_spool_is_a_notice_and_the_tests_still_import(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a spool path that does not exist, the step notes it and imports the tests as usual."""
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=str(tmp_path / "missing.ndjson"))
+
+    # Assert
+    assert process.returncode == 0
+    assert (outputs["imported"], outputs["ai-logs-attached"]) == ("true", "0")
+    assert "::notice title=ReportPortal AI annotations skipped::" in process.stdout
+
+
+def test_lines_that_are_not_json_are_skipped_and_the_rest_are_read(tmp_path: Path) -> None:
+    """Given a spool with a broken line among good ones, the good annotations are kept."""
+    # Arrange
+    spool = tmp_path / "events.ndjson"
+    spool.write_text("{not json\n" + json.dumps(spool_event("test_adopt", "test_adopt")) + "\n" + json.dumps({"junit": {"classname": "a", "name": "b"}}) + "\n")
+
+    # Act
+    annotations = rp.read_ai_annotations(str(spool))
+
+    # Assert
+    assert annotations == {("test_adopt", "test_adopt"): [ADOPT_AI]}
+
+
+def test_each_distinct_annotation_of_a_test_is_attached_once(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given one test key with two different annotations, such as a call failure and a teardown error that the JUnit file merges into one test, each is attached as its own log, labelled with its match strategy; a repeated annotation is attached once."""
+    # Arrange
+    teardown = {**ADOPT_AI, "likely_reason": "Teardown lost the node", "match_strategy": "text_match"}
+    spool = write_spool(
+        tmp_path,
+        spool_event("test_adopt", "test_adopt"),
+        spool_event("test_adopt", "test_adopt", ai=teardown),
+        spool_event("test_adopt", "test_adopt"),
+    )
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+
+    # Assert
+    assert outputs["ai-logs-attached"] == "2"
+    logs = ai_logs(stand_in.sent)
+    assert {log["itemUuid"] for log in logs} == {item_named(stand_in.sent, "test_adopt::test_adopt")}
+    assert [log["message"] for log in logs] == [rp.ai_log_message(ADOPT_AI), rp.ai_log_message(teardown)]
+    assert "(text_match)" in logs[1]["message"]
+
+
+def test_only_this_runs_spool_lines_are_used(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a spool that also holds the same test's lines from an earlier run and an earlier attempt, only this run's annotation is attached."""
+    # Arrange
+    stale = {**ADOPT_AI, "likely_reason": "An earlier run's reason"}
+    spool = write_spool(
+        tmp_path,
+        spool_event("test_adopt", "test_adopt", ai=stale, run_id="999"),
+        spool_event("test_adopt", "test_adopt", ai=stale, run_attempt=2),
+        spool_event("test_adopt", "test_adopt"),
+    )
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool, run={"GITHUB_RUN_ID": "1001", "GITHUB_RUN_ATTEMPT": "1"})
+
+    # Assert
+    assert outputs["ai-logs-attached"] == "1"
+    [log] = ai_logs(stand_in.sent)
+    assert log["message"] == rp.ai_log_message(ADOPT_AI)
+
+
+def test_without_the_run_variables_every_line_is_used_with_a_notice(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given no GITHUB_RUN_ID or GITHUB_RUN_ATTEMPT, as when run locally, the spool is not filtered by run and the step says so."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt", run_id="999"))
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool, run={})
+
+    # Assert
+    assert outputs["ai-logs-attached"] == "1"
+    assert "::notice title=ReportPortal AI annotations not filtered by run::" in process.stdout
+
+
+def test_the_golden_spool_annotates_exactly_its_failed_tests(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given test-results-report's golden spool and the JUnit file it was built from, each annotated failure gets exactly its golden ai fields on its own item, and the passed test gets nothing."""
+    # Arrange
+    golden = [json.loads(line) for line in (GOLDEN / "spool-golden.ndjson").read_text().splitlines()]
+    annotated = [event for event in golden if "ai" in event]
+    assert len(annotated) == 2 and any(event["junit"]["classname"] == "" for event in annotated)
+
+    # Act
+    process, outputs = run_import(
+        tmp_path, stand_in.url, (GOLDEN / "spool-golden-junit.xml").read_text(), test_history_path=str(GOLDEN / "spool-golden.ndjson")
+    )
+
+    # Assert
+    assert process.returncode == 0
+    assert outputs["ai-logs-attached"] == str(len(annotated))
+    logs = ai_logs(stand_in.sent)
+    expected = {item_named(stand_in.sent, f"{e['junit']['classname']}::{e['junit']['name']}"): rp.ai_log_message(e["ai"]) for e in annotated}
+    assert {log["itemUuid"]: log["message"] for log in logs} == expected
+    assert len(logs) == len(expected)
+    for event in annotated:
+        for field, _ in rp.AI_FIELDS:
+            assert f"{event['ai'][field]}" in expected[item_named(stand_in.sent, f"{event['junit']['classname']}::{event['junit']['name']}")]
+
+
+def test_a_refused_annotation_log_still_finishes_the_launch(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given ReportPortal refusing the annotation log, the step warns, finishes the launch with its status, and imported stays true."""
+    # Arrange
+    stand_in.reject_ai_logs["on"] = True
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"))
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+
+    # Assert
+    assert process.returncode == 0
+    assert (outputs["imported"], outputs["ai-logs-attached"]) == ("true", "0")
+    assert "::warning title=ReportPortal AI annotation not attached::" in process.stdout
+    assert next(s for s in stand_in.sent if s.path.endswith(f"/{LAUNCH}/finish")).body["status"] == "FAILED"
