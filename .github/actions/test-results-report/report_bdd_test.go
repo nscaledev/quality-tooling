@@ -284,6 +284,8 @@ var _ = Describe("Test Results Report", func() {
 
 				outputs := readOutputFile(outputPath)
 				Expect(outputs).To(HaveKeyWithValue("slack-sent", "true"))
+				// The analysis is also saved for later steps, such as the ReportPortal import.
+				Expect(readTestFile(outputs["ai-analysis-path"])).To(Equal("## Test Failure Analysis\n\nAI grouped failure summary.\n"))
 			})
 
 			It("should run AI analysis and Slack before test history OTLP shipping", func() {

@@ -831,7 +831,7 @@ func TestTestHistoryOTLPExportsTypedPropertyAttributes(t *testing.T) {
 	t.Parallel()
 
 	events := junitPropertiesTestHistoryEvents(t)
-	body, err := json.Marshal(testHistoryOTLPLogsPayload(events, nil))
+	body, err := json.Marshal(testHistoryOTLPLogsPayload(events))
 	if err != nil {
 		t.Fatalf("marshal payload: %v", err)
 	}

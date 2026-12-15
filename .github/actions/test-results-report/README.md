@@ -227,6 +227,20 @@ avg by (test_property_model) (
 )
 ```
 
+#### Spool join key and AI annotation
+
+Each spool line from a JUnit file also carries `junit`, the testcase's `classname` and `name` attributes exactly as written (a missing attribute is `""`; Ginkgo and Playwright events have no `junit`). Other tools join on it without fuzzy matching; the ReportPortal action's import keys its replayed tests the same way.
+
+A failed test that the AI failure analysis annotated also carries `ai`, with exactly the values sent as the `test.history.ai.*` OTLP attributes: both come from one computation, cleaned and truncated the same way. Passed and skipped tests, failures the analysis did not annotate, and runs without AI analysis have no `ai`. `match_strategy` is `single_pattern` when the analysis found one run-wide pattern and applied it to every failure, or `text_match` when a pattern matched this test's text.
+
+```json
+{"event_id":"…","test_id":"…","test_name":"fails[a b]","status":"failed","junit":{"classname":"pkg.mod","name":"fails[a b]"},"ai":{"category":"infra/external","what_failed":"File storage cleanup","why_failed":"Delete returned 404","likely_reason":"File storage cleanup raced after network deletion","next_check":"Check file-storage cleanup.","match_strategy":"single_pattern"}}
+```
+
+(Other event fields omitted.) A testcase attribute holding a literal, unescaped tab or newline is kept as is here, while XML parsers such as Python's normalise it to a space, so such a test does not join; JUnit writers normally escape these characters as `&#10;`, which both sides read the same.
+
+The spool file is appended to, so it can hold lines from earlier report steps or runs; consumers filter on `run_id` and `run_attempt`. `testdata/spool-golden.ndjson` is the spool for `testdata/spool-golden-junit.xml` with a fixed analysis (`started_at` blanked). A Go test keeps it in step with this action, and the ReportPortal action's tests replay it, so a change to the key or the `ai` fields fails one side or the other. Regenerate it with `UPDATE_GOLDEN=1 go test ./...`.
+
 Legacy API posting remains available for compatibility by setting `test-history-publish-mode: api` with `test-history-api-url` and `test-history-token`, or by leaving `publish-test-history: auto` while providing `TEST_HISTORY_API_URL`.
 
 ### Grafana Enrichment Gate
@@ -495,6 +509,7 @@ The action emits counts and comparison values:
 - `recurring-skips`
 - `resolved-skips`
 - `slack-sent`
+- `ai-analysis-path`: a Markdown file with the AI failure analysis (the step summary's `## Test Failure Analysis` section), written to `RUNNER_TEMP` with a unique name. Empty when AI analysis is off, failed, timed out or produced nothing. Writing it never fails the report.
 - `test-history-enabled`
 - `test-history-publish-mode`
 - `test-history-shipping-status`

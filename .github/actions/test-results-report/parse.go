@@ -317,6 +317,7 @@ func collectJUnitSuite(suite junitSuite, parents []string, tests *[]TestCase) {
 			Duration: parseSecondsDuration(tc.Time),
 			Message:  message,
 			Output:   strings.TrimSpace(tc.SystemOut),
+			JUnit:    &JUnitKey{ClassName: tc.ClassName, Name: tc.Name},
 
 			Properties: properties,
 		})

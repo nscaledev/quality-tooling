@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="golden" tests="3" failures="2">
+  <testcase classname="tests.test_storage" name="test_file_storage_cleanup" time="0.25">
+    <failure message="DELETE /file-storage returned 404">file storage cleanup raced after network deletion</failure>
+  </testcase>
+  <testcase classname="tests.test_storage" name="test_list_volumes" time="0.1"/>
+  <testcase name="test_gateway_quota" time="0.5">
+    <failure message="POST /quota returned 429">gateway quota exhausted</failure>
+  </testcase>
+</testsuite>

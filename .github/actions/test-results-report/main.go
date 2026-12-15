@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -172,6 +173,10 @@ func run(ctx context.Context, config Config) error {
 		return err
 	}
 	if err := writeTestHistoryOutputs(os.Getenv("GITHUB_OUTPUT"), testHistoryResult); err != nil {
+		return err
+	}
+	aiAnalysisPath := writeAIAnalysisFile(firstNonEmpty(os.Getenv("RUNNER_TEMP"), os.TempDir()), aiAnalysis)
+	if err := writeAIAnalysisOutputs(os.Getenv("GITHUB_OUTPUT"), aiAnalysisPath); err != nil {
 		return err
 	}
 	logReportTiming("write-outputs", stageStarted)
@@ -433,6 +438,44 @@ func writeOutputs(path string, analysis Analysis, slackSent bool, components ...
 		if _, err := fmt.Fprintf(file, "%s=%s\n", value.key, cleanOneLine(value.value)); err != nil {
 			return fmt.Errorf("write GITHUB_OUTPUT: %w", err)
 		}
+	}
+	return nil
+}
+
+// writeAIAnalysisFile saves the AI failure analysis Markdown, the same text the step summary shows,
+// so later steps such as the ReportPortal import can attach it. It returns the file's path, or ""
+// when there is no analysis or the file cannot be written: the analysis is optional, so a write
+// failure is a warning, never a failed report.
+func writeAIAnalysisFile(dir string, analysis *AIAnalysis) string {
+	if analysis == nil || strings.TrimSpace(analysis.StepSummary) == "" {
+		return ""
+	}
+	// A unique name, because the action can run more than once in a job.
+	file, err := os.CreateTemp(dir, "test-results-report-ai-analysis-*.md")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: AI analysis file not written: %v\n", err)
+		return ""
+	}
+	_, writeErr := file.WriteString(analysis.StepSummary + "\n")
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: AI analysis file not written: %v\n", err)
+		_ = os.Remove(file.Name())
+		return ""
+	}
+	return file.Name()
+}
+
+func writeAIAnalysisOutputs(path string, analysisPath string) error {
+	if path == "" {
+		return nil
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("open GITHUB_OUTPUT: %w", err)
+	}
+	defer file.Close()
+	if _, err := fmt.Fprintf(file, "ai-analysis-path=%s\n", analysisPath); err != nil {
+		return fmt.Errorf("write GITHUB_OUTPUT: %w", err)
 	}
 	return nil
 }

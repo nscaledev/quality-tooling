@@ -34,6 +34,16 @@ type TestCase struct {
 	Output    string
 	// Properties holds JUnit <testcase><properties> in document order.
 	Properties []TestProperty
+	// JUnit holds the testcase's classname and name attributes exactly as written, without the
+	// fallbacks Suite and Name apply, so other tools can find the same testcase. Nil for other formats.
+	JUnit *JUnitKey
+}
+
+// JUnitKey identifies a JUnit testcase by its raw classname and name attributes; a missing attribute
+// is "". The ReportPortal import keys its replayed tests the same way.
+type JUnitKey struct {
+	ClassName string `json:"classname"`
+	Name      string `json:"name"`
 }
 
 type TestProperty struct {

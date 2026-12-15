@@ -362,6 +362,9 @@ outputs:
   component-repo:
     description: 'Resolved tested service/component repository.'
     value: ${{ steps.report.outputs.component-repo }}
+  ai-analysis-path:
+    description: 'Path of a Markdown file holding the AI failure analysis, the same text as the step summary section, for later steps such as the ReportPortal import to attach. Empty when no analysis was produced.'
+    value: ${{ steps.report.outputs.ai-analysis-path }}
   test-history-enabled:
     description: 'true if test history publishing/spooling ran.'
     value: ${{ steps.report.outputs.test-history-enabled }}
@@ -381,7 +384,7 @@ outputs:
     description: 'true if events were accepted by the OTLP collector or legacy test-history-api.'
     value: ${{ steps.report.outputs.test-history-posted }}
   test-history-spool-path:
-    description: 'Path to the NDJSON test history spool file.'
+    description: 'Path to the NDJSON test history spool file. Each JUnit event carries its raw testcase classname and name as junit, and an annotated failure carries the AI annotation as ai, with the same values as the test.history.ai.* OTLP attributes.'
     value: ${{ steps.report.outputs.test-history-spool-path }}
   test-history-spool-artifact-url:
     description: 'URL for the uploaded test history retry spool artifact when upload ran.'
