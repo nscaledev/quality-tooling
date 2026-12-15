@@ -61,7 +61,9 @@ Tests are laid out one after another, ending when the step runs, so durations ar
 
 #### Attaching a failure analysis to the launch
 
-Give the import step a Markdown file in `launch-log-path` and it is posted, rendered as Markdown, as a log on the launch itself, before the launch is finished, so it sits next to the failed tests. The usual file is the failure analysis written by `test-results-report`, which runs earlier in the same job:
+Give the import step a Markdown file in `launch-log-path` and it is posted, rendered as Markdown, as a log on the launch itself, before the launch is finished, so it sits next to the failed tests. The usual file is the failure analysis written by `test-results-report`.
+
+When `test-results-report` runs earlier in the same job, nothing needs wiring: it shares its analysis file and spool as `TEST_RESULTS_REPORT_AI_ANALYSIS_PATH` and `TEST_RESULTS_REPORT_SPOOL_PATH`, and the import uses them when `launch-log-path` and `test-history-path` are empty. When a job runs `test-results-report` more than once, the last run's files are the ones shared, including empty paths when it had none; pass the paths explicitly to import an earlier report's. A shared path is set only for a file that exists. Environment variables do not cross jobs, so a ReportPortal job separate from the test job has to carry the files over as an artifact and pass the paths. Passing them explicitly looks like this:
 
 ```yaml
 - name: Import the results into ReportPortal
@@ -84,11 +86,27 @@ A missing or empty file (for example a passing run, which has no analysis) is sk
 
 The log starts with `AI failure analysis (<match_strategy>)`. `single_pattern` means the analysis found one run-wide pattern and applied it to every failure, not to this test specifically; `text_match` means the pattern matched this test's failure text. The annotation is `INFO` rather than `ERROR` so ReportPortal's auto-analysis and error filters keep working on the real failure text.
 
-The spool is appended to, so it can hold lines from earlier runs or attempts. Only lines whose `run_id` and `run_attempt` match `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` are used. Without those variables, as when run locally, every line is used and the step says so in a notice.
+The spool is appended to, so it can hold lines from earlier runs or attempts. Only lines whose `run_id` and `run_attempt` match `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` are used. Without those variables, as when run locally, every line is used and the step says so in a notice. The spool `test-results-report` shares through the job's environment is a copy of only that report's lines, so a test that ran twice in one job gets the annotation of the report that ran last, or none. A `test-history-path` input given by hand is the whole spool, and two reports of the same test in one run both apply.
 
 One test can have several different annotations. For example, a pytest test whose call failed and whose teardown errored is two events in the spool but one testcase in the JUnit file. Each different annotation is attached as its own log, labelled with its match strategy; a repeated one is attached once.
 
 A missing or unreadable spool, or a line that is not JSON, is a notice and the tests import as usual. A refused log is a warning and never stops the launch being finished; `ai-logs-attached` counts the annotation logs that arrived.
+
+#### Setting the defect type from the AI category
+
+Off by default: set `ai-defect-types: 'true'` to turn it on for a project once its AI analysis has proved reliable there. How well a failure can be classified depends on the project's context, and a wrong defect type can hide a real product bug, while the AI log alone only adds a hint.
+
+With it on, when the AI analysis is confident about a failed test, it is filed under the ReportPortal defect type its category names instead of To Investigate. Confident means every annotation of the test has the same category, and each was matched to the test's own failure text (`text_match`), or the test is the only failure both in this import and in the run the analysis saw (counted from the spool, so importing some of a run's JUnit files does not make a run-wide pattern look specific). A run-wide pattern (`single_pattern`) over several failures could hide a real product bug among them, so those tests stay To Investigate with the AI log attached. A filed test is marked auto-analysed (the AA badge) with a comment naming the category, so a person can see where it came from and change it:
+
+| AI category | Defect type |
+| --- | --- |
+| `code/core logic` | Product Bug |
+| `test/false failure` | Automation Bug |
+| `infra/external`, `configuration` | System Issue |
+
+`unknown/mixed`, any other category, or annotations with different categories (even two that map to the same defect type) leave the test To Investigate. `ai-defects-set` counts the tests sent with a defect type; ReportPortal applies the finish asynchronously, so it counts requests. The import log line reports the launch log, the AI logs and the defect types requested, so a run can be checked without opening ReportPortal.
+
+Known limit: a `text_match` can rest on a single shared word (for example "database" in both a connection timeout and an application bug), and equal scores go to the first pattern, so a confident category can still be wrong. That is why it is opt-in.
 
 ## Inputs
 
@@ -112,8 +130,9 @@ A missing or unreadable spool, or a line that is not JSON, is a notice and the t
 | `health-path` | no | `/health` | Path that answers 200 when the app is reachable. |
 | `diag-port` | no | `57264` | Diagnostics port of the tunnel process. Differs from the Grafana tunnel's 57263 so both can run in one job. |
 | `junit-paths` | no | | Space-separated glob patterns of the JUnit files the job wrote, relative to the job's workspace and not to the `working-directory` input. In `finish` mode the action counts their test cases, compares the count with the launch and sets `complete`; empty skips the check. In `import` mode these are the files that are replayed. |
-| `test-history-path` | no | | With `import`, `test-results-report`'s NDJSON spool (`test-history-spool-path`). Each failed test with an exactly matching AI annotation gets it as a log. See [Attaching each failed test's AI annotation](#attaching-each-failed-tests-ai-annotation). |
-| `launch-log-path` | no | | With `import`, a text file to attach to the launch as a log before it is finished, such as `test-results-report`'s `ai-analysis-path`. A missing or empty file is skipped. See [Attaching a failure analysis to the launch](#attaching-a-failure-analysis-to-the-launch). |
+| `test-history-path` | no | | With `import`, `test-results-report`'s NDJSON spool (`test-history-spool-path`). Each failed test with an exactly matching AI annotation gets it as a log, and, with `ai-defect-types`, its defect type when the category names one. Empty uses the spool `test-results-report` shared earlier in the job. See [Attaching each failed test's AI annotation](#attaching-each-failed-tests-ai-annotation). |
+| `launch-log-path` | no | | With `import`, a text file to attach to the launch as a log before it is finished, such as `test-results-report`'s `ai-analysis-path`. A missing or empty file is skipped. Empty uses the analysis `test-results-report` shared earlier in the job. See [Attaching a failure analysis to the launch](#attaching-a-failure-analysis-to-the-launch). |
+| `ai-defect-types` | no | `false` | With `import`, `true` lets a confident AI category set a failed test's defect type instead of To Investigate. See [Setting the defect type from the AI category](#setting-the-defect-type-from-the-ai-category). |
 | `completeness-timeout` | no | `180` | Seconds the finish step waits for the launch to reach the expected count, a finite number of zero or more. It stops as soon as the count is reached, so a complete run pays nothing, and a launch that never reaches it makes the step wait the full timeout. ReportPortal processes results asynchronously, so the total can trail the end of the run. |
 
 ## Outputs
@@ -128,6 +147,7 @@ A missing or unreadable spool, or a line that is not JSON, is a notice and the t
 | `reported-items` | Tests the launch held when checked. Empty when it could not be read. |
 | `expected-items` | Test cases counted in the JUnit files. |
 | `imported` | With `import`: `true` when the files were replayed into the launch, `false` when they could not be, including when they held no test cases. Empty in other modes. |
+| `ai-defects-set` | With `import`: how many failed tests were filed under the defect type their AI annotation category names; `0` unless `ai-defect-types` is `true`. Empty when the import did not run or failed. |
 | `ai-logs-attached` | With `import`: how many AI annotation logs from `test-history-path` were attached to failed tests. Empty when the import did not run or failed. |
 | `launch-log-attached` | With `import`: `true` when the `launch-log-path` file was attached to the launch, `false` when none was given, it was skipped or ReportPortal refused it. Empty when the import did not run or failed. |
 

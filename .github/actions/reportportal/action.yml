@@ -78,13 +78,17 @@ inputs:
     required: false
     default: ''
   launch-log-path:
-    description: 'With mode import, a text file to attach to the launch as a log before it is finished, for example the failure analysis from test-results-report''s ai-analysis-path output. A missing or empty file is skipped. Text past 32,000 characters is cut.'
+    description: 'With mode import, a text file to attach to the launch as a log before it is finished, for example the failure analysis from test-results-report''s ai-analysis-path output. A missing or empty file is skipped. Text past 32,000 characters is cut. Empty uses the file test-results-report shared earlier in the same job, if any.'
     required: false
     default: ''
   test-history-path:
-    description: 'With mode import, the NDJSON spool from test-results-report (its test-history-spool-path output). Only lines of this run (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT) are used. Each failed test whose exact JUnit classname and name has AI failure annotations in it gets each distinct one as an INFO log. A missing or unreadable file is skipped with a notice.'
+    description: 'With mode import, the NDJSON spool from test-results-report (its test-history-spool-path output). Only lines of this run (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT) are used. Each failed test whose exact JUnit classname and name has AI failure annotations in it gets each distinct one as an INFO log. With ai-defect-types, a confident category also sets the defect type. A missing or unreadable file is skipped with a notice. Empty uses the spool test-results-report shared earlier in the same job, if any.'
     required: false
     default: ''
+  ai-defect-types:
+    description: 'With mode import, "true" lets the AI analysis set a failed test''s defect type instead of To Investigate. Off by default: turn it on per project once its analysis has proved reliable. Set only when all of the test''s annotations share a category that names a defect type (code/core logic: Product Bug; test/false failure: Automation Bug; infra/external or configuration: System Issue) and were matched to its own failure text, or it is the only failure both in the import and in the analysed run; marked auto-analysed so a person can change it. A text match can rest on one shared word, so a category can still be wrong.'
+    required: false
+    default: 'false'
   completeness-timeout:
     description: 'Seconds the finish step waits for the launch to reach the expected test count before reporting it incomplete.'
     required: false
@@ -121,6 +125,9 @@ outputs:
   ai-logs-attached:
     description: 'With mode import, how many AI failure annotation logs from test-history-path were attached to failed tests. Empty when the import did not run or failed.'
     value: ${{ steps.import.outputs.ai-logs-attached }}
+  ai-defects-set:
+    description: 'With mode import, how many failed tests were sent with the defect type their AI annotation category names; 0 unless ai-defect-types is true. Empty when the import did not run or failed.'
+    value: ${{ steps.import.outputs.ai-defects-set }}
 
 runs:
   using: 'composite'
@@ -216,4 +223,5 @@ runs:
         INPUT_LAUNCH_UUID: ${{ inputs.launch-uuid }}
         INPUT_LAUNCH_LOG_PATH: ${{ inputs.launch-log-path }}
         INPUT_TEST_HISTORY_PATH: ${{ inputs.test-history-path }}
+        INPUT_AI_DEFECT_TYPES: ${{ inputs.ai-defect-types }}
       run: python3 "$ACTION_PATH/scripts/reportportal.py" import

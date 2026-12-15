@@ -100,7 +100,14 @@ def stand_in() -> Iterator[StandIn]:
 
 
 def run_import(
-    tmp_path: Path, endpoint: str, junit: str, launch_log_path: str = "", test_history_path: str = "", run: dict[str, str] | None = None
+    tmp_path: Path,
+    endpoint: str,
+    junit: str,
+    launch_log_path: str = "",
+    test_history_path: str = "",
+    run: dict[str, str] | None = None,
+    shared: dict[str, str] | None = None,
+    ai_defect_types: str = "",
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
     """Run the import step as the action does, on a JUnit file with the given content."""
     results = tmp_path / "hardware.xml"
@@ -117,7 +124,9 @@ def run_import(
         "INPUT_LAUNCH_UUID": LAUNCH,
         "INPUT_LAUNCH_LOG_PATH": launch_log_path,
         "INPUT_TEST_HISTORY_PATH": test_history_path,
+        "INPUT_AI_DEFECT_TYPES": ai_defect_types,
         **(THIS_RUN if run is None else run),
+        **(shared or {}),  # what test-results-report shared through GITHUB_ENV earlier in the job
     }
     process = subprocess.run(
         [sys.executable, str(SCRIPT), "import"], env=environment, cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False
@@ -420,10 +429,11 @@ def test_lines_that_are_not_json_are_skipped_and_the_rest_are_read(tmp_path: Pat
     spool.write_text("{not json\n" + json.dumps(spool_event("test_adopt", "test_adopt")) + "\n" + json.dumps({"junit": {"classname": "a", "name": "b"}}) + "\n")
 
     # Act
-    annotations = rp.read_ai_annotations(str(spool))
+    reading = rp.read_ai_annotations(str(spool))
 
     # Assert
-    assert annotations == {("test_adopt", "test_adopt"): [ADOPT_AI]}
+    assert reading.annotations == {("test_adopt", "test_adopt"): [ADOPT_AI]}
+    assert reading.failures == 1
 
 
 def test_each_distinct_annotation_of_a_test_is_attached_once(tmp_path: Path, stand_in: StandIn) -> None:
@@ -519,3 +529,156 @@ def test_a_refused_annotation_log_still_finishes_the_launch(tmp_path: Path, stan
     assert (outputs["imported"], outputs["ai-logs-attached"]) == ("true", "0")
     assert "::warning title=ReportPortal AI annotation not attached::" in process.stdout
     assert next(s for s in stand_in.sent if s.path.endswith(f"/{LAUNCH}/finish")).body["status"] == "FAILED"
+
+
+def finish_of(sent: list[Sent], step_name: str) -> dict[str, Any]:
+    """The finish request body of the test item with this name."""
+    item = item_named(sent, step_name)
+    return next(s.body for s in sent if s.method == "PUT" and s.path.endswith(f"/item/{item}") and "status" in s.body)
+
+
+@pytest.mark.parametrize(
+    ("category", "locator"),
+    [("code/core logic", "pb001"), ("test/false failure", "ab001"), ("infra/external", "si001"), ("configuration", "si001"), (" Infra/External ", "si001")],
+)
+def test_a_failed_test_is_filed_under_the_defect_type_its_ai_category_names(tmp_path: Path, stand_in: StandIn, category: str, locator: str) -> None:
+    """Given a failed test whose annotation category names an owner, it is finished with that defect type, marked auto-analysed."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt", ai={**ADOPT_AI, "category": category, "match_strategy": "text_match"}))
+
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool, ai_defect_types="true")
+
+    # Assert
+    issue = finish_of(stand_in.sent, "test_adopt::test_adopt")["issue"]
+    assert (issue["issueType"], issue["autoAnalyzed"]) == (locator, True)
+    assert category.strip().lower() in issue["comment"]
+    assert outputs["ai-defects-set"] == "1"
+    assert "Defect types requested from the AI analysis: 1." in process.stdout
+
+
+@pytest.mark.parametrize("categories", [["unknown/mixed"], ["skipped"], [""], ["infra/external", "code/core logic"], ["infra/external", "configuration"]])
+def test_an_unowned_or_disputed_category_leaves_the_test_to_investigate(tmp_path: Path, stand_in: StandIn, categories: list[str]) -> None:
+    """Given annotations whose category names no owner, or that disagree, the test keeps no issue so ReportPortal files it To Investigate; the logs still attach."""
+    # Arrange
+    events = [
+        spool_event("test_adopt", "test_adopt", ai={**ADOPT_AI, "category": category, "why_failed": f"reason {index}", "match_strategy": "text_match"})
+        for index, category in enumerate(categories)
+    ]
+    spool = write_spool(tmp_path, *events)
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool, ai_defect_types="true")
+
+    # Assert
+    assert "issue" not in finish_of(stand_in.sent, "test_adopt::test_adopt")
+    assert (outputs["ai-logs-attached"], outputs["ai-defects-set"]) == (str(len(categories)), "0")
+
+
+def test_paths_shared_by_test_results_report_are_used_when_the_inputs_are_empty(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given no path inputs but the analysis and spool test-results-report shared in the job, both are attached."""
+    # Arrange
+    analysis = tmp_path / "analysis.md"
+    analysis.write_text("## Failure analysis")
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"))
+    shared = {"TEST_RESULTS_REPORT_AI_ANALYSIS_PATH": str(analysis), "TEST_RESULTS_REPORT_SPOOL_PATH": spool}
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, shared=shared)
+
+    # Assert
+    assert (outputs["launch-log-attached"], outputs["ai-logs-attached"]) == ("true", "1")
+
+
+def test_explicit_path_inputs_win_over_the_shared_ones(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given both a path input and a shared path, the input is used."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"))
+    shared = {"TEST_RESULTS_REPORT_SPOOL_PATH": str(tmp_path / "missing.ndjson")}
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool, shared=shared)
+
+    # Assert
+    assert outputs["ai-logs-attached"] == "1"
+
+
+def test_an_empty_shared_path_means_none_even_after_an_earlier_report(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a later report in the job that shared empty paths, nothing from an earlier report is attached."""
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, shared={"TEST_RESULTS_REPORT_AI_ANALYSIS_PATH": "", "TEST_RESULTS_REPORT_SPOOL_PATH": ""})
+
+    # Assert
+    assert (outputs["launch-log-attached"], outputs["ai-logs-attached"]) == ("false", "0")
+
+
+def test_a_run_without_any_ai_files_imports_exactly_as_before(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given no path inputs and nothing shared by test-results-report, as for a job that never ran it or a passing run, the import sends no AI logs, no launch log and no AI defect type, and prints no AI notices."""
+    # Act
+    process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN)
+
+    # Assert
+    assert process.returncode == 0
+    assert (outputs["imported"], outputs["launch-log-attached"], outputs["ai-logs-attached"], outputs["ai-defects-set"]) == ("true", "false", "0", "0")
+    assert [s for s in stand_in.sent if s.path.endswith("/log/entry") and s.body.get("level") == "INFO"] == []
+    assert "issue" not in finish_of(stand_in.sent, "test_adopt::test_adopt")
+    assert finish_of(stand_in.sent, "test_firmware::test_firmware")["issue"] == {"issueType": "NOT_ISSUE"}
+    assert "::notice" not in process.stdout and "::warning" not in process.stdout
+
+
+ONE_FAILURE = """<testsuites><testsuite>
+<testcase classname="test_enrol" name="test_enrol" time="1"/>
+<testcase classname="test_adopt" name="test_adopt" time="2"><failure message="SLURM_ADOPT_FAILED">trace</failure></testcase>
+</testsuite></testsuites>"""
+
+
+def test_a_run_wide_pattern_over_several_failures_attaches_its_log_but_no_defect_type(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a single_pattern annotation in a run with several failures, the log is attached and the test stays To Investigate, since the pattern may not be about it."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"))
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool, ai_defect_types="true")
+
+    # Assert
+    assert (outputs["ai-logs-attached"], outputs["ai-defects-set"]) == ("1", "0")
+    assert "issue" not in finish_of(stand_in.sent, "test_adopt::test_adopt")
+
+
+def test_a_run_wide_pattern_sets_the_defect_type_of_the_only_failure(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a single_pattern annotation in a run with one failure, the pattern can only be about that test, so its defect type is set."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"))
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, ONE_FAILURE, test_history_path=spool, ai_defect_types="true")
+
+    # Assert
+    assert outputs["ai-defects-set"] == "1"
+    assert finish_of(stand_in.sent, "test_adopt::test_adopt")["issue"]["issueType"] == "si001"
+
+
+def test_defect_types_are_off_unless_the_project_turns_them_on(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a confident annotation and no ai-defect-types, the log is attached and the test stays To Investigate."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt", ai={**ADOPT_AI, "category": "infra/external", "match_strategy": "text_match"}))
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+
+    # Assert
+    assert (outputs["ai-logs-attached"], outputs["ai-defects-set"]) == ("1", "0")
+    assert "issue" not in finish_of(stand_in.sent, "test_adopt::test_adopt")
+
+
+def test_a_partial_import_of_a_run_with_several_failures_keeps_the_run_wide_pattern_to_investigate(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given an analysis that saw two failures and a JUnit import holding only one of them, the run-wide pattern sets no defect type."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"), spool_event("test_network", "test_network"))
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, ONE_FAILURE, test_history_path=spool, ai_defect_types="true")
+
+    # Assert
+    assert (outputs["ai-logs-attached"], outputs["ai-defects-set"]) == ("1", "0")
+    assert "issue" not in finish_of(stand_in.sent, "test_adopt::test_adopt")

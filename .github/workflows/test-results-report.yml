@@ -103,3 +103,51 @@ jobs:
         run: |
           echo "::error::A claude-token with a newline inside it passed the input check"
           exit 1
+
+  shared-spool-is-per-report:
+    # The spool is appended to by every report in a job. The path shared with later steps must hold only
+    # the latest report's lines, so a test reported twice never picks up the earlier report's annotation.
+    name: shared spool holds only the latest report
+    runs-on: ubuntu-latest
+    env:
+      SPOOL: ${{ github.workspace }}/../spool/events.ndjson
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: First report
+        id: first
+        uses: ./.github/actions/test-results-report
+        with:
+          test-results-path: .github/actions/test-results-report/testdata/current-junit.xml
+          publish-test-history: 'true'
+          test-history-publish-mode: api
+          test-history-output-path: ${{ env.SPOOL }}
+          test-history-upload-spool: 'false'
+          send-slack: 'false'
+
+      - name: Remember the first report's shared spool
+        run: echo "FIRST_SHARED=$TEST_RESULTS_REPORT_SPOOL_PATH" >> "$GITHUB_ENV"
+
+      - name: Second report of the same tests
+        id: second
+        uses: ./.github/actions/test-results-report
+        with:
+          test-results-path: .github/actions/test-results-report/testdata/current-junit.xml
+          publish-test-history: 'true'
+          test-history-publish-mode: api
+          test-history-output-path: ${{ env.SPOOL }}
+          test-history-upload-spool: 'false'
+          send-slack: 'false'
+
+      - name: Check each shared spool holds only its own report's lines
+        env:
+          FIRST_EVENTS: ${{ steps.first.outputs.test-history-events }}
+          SECOND_EVENTS: ${{ steps.second.outputs.test-history-events }}
+        run: |
+          set -euo pipefail
+          [ "$FIRST_EVENTS" -gt 0 ] || { echo "::error::the first report wrote no events"; exit 1; }
+          [ "$(wc -l < "$SPOOL")" -eq $(( FIRST_EVENTS + SECOND_EVENTS )) ] || { echo "::error::the spool does not hold both reports"; exit 1; }
+          [ "$TEST_RESULTS_REPORT_SPOOL_PATH" != "$FIRST_SHARED" ] || { echo "::error::the second report shared the first report's file"; exit 1; }
+          [ "$(wc -l < "$FIRST_SHARED")" -eq "$FIRST_EVENTS" ] || { echo "::error::the first shared spool is not the first report's lines"; exit 1; }
+          tail -n "$SECOND_EVENTS" "$SPOOL" | cmp - "$TEST_RESULTS_REPORT_SPOOL_PATH" || { echo "::error::the shared spool is not the second report's lines"; exit 1; }
