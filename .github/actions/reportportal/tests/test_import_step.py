@@ -541,7 +541,7 @@ def finish_of(sent: list[Sent], step_name: str) -> dict[str, Any]:
 def test_a_failed_test_is_filed_under_the_defect_type_its_ai_category_names(tmp_path: Path, stand_in: StandIn, category: str, locator: str) -> None:
     """Given a failed test whose annotation category names an owner, it is finished with that defect type, marked auto-analysed."""
     # Arrange
-    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt", ai={**ADOPT_AI, "category": category}))
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt", ai={**ADOPT_AI, "category": category, "match_strategy": "text_match"}))
 
     # Act
     process, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
@@ -551,14 +551,17 @@ def test_a_failed_test_is_filed_under_the_defect_type_its_ai_category_names(tmp_
     assert (issue["issueType"], issue["autoAnalyzed"]) == (locator, True)
     assert category.strip().lower() in issue["comment"]
     assert outputs["ai-defects-set"] == "1"
-    assert "Defect types set from the AI analysis: 1." in process.stdout
+    assert "Defect types requested from the AI analysis: 1." in process.stdout
 
 
 @pytest.mark.parametrize("categories", [["unknown/mixed"], ["skipped"], [""], ["infra/external", "code/core logic"], ["infra/external", "configuration"]])
 def test_an_unowned_or_disputed_category_leaves_the_test_to_investigate(tmp_path: Path, stand_in: StandIn, categories: list[str]) -> None:
     """Given annotations whose category names no owner, or that disagree, the test keeps no issue so ReportPortal files it To Investigate; the logs still attach."""
     # Arrange
-    events = [spool_event("test_adopt", "test_adopt", ai={**ADOPT_AI, "category": category, "why_failed": f"reason {index}"}) for index, category in enumerate(categories)]
+    events = [
+        spool_event("test_adopt", "test_adopt", ai={**ADOPT_AI, "category": category, "why_failed": f"reason {index}", "match_strategy": "text_match"})
+        for index, category in enumerate(categories)
+    ]
     spool = write_spool(tmp_path, *events)
 
     # Act
@@ -581,7 +584,7 @@ def test_paths_shared_by_test_results_report_are_used_when_the_inputs_are_empty(
     _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, shared=shared)
 
     # Assert
-    assert (outputs["launch-log-attached"], outputs["ai-logs-attached"], outputs["ai-defects-set"]) == ("true", "1", "1")
+    assert (outputs["launch-log-attached"], outputs["ai-logs-attached"]) == ("true", "1")
 
 
 def test_explicit_path_inputs_win_over_the_shared_ones(tmp_path: Path, stand_in: StandIn) -> None:
@@ -618,3 +621,35 @@ def test_a_run_without_any_ai_files_imports_exactly_as_before(tmp_path: Path, st
     assert "issue" not in finish_of(stand_in.sent, "test_adopt::test_adopt")
     assert finish_of(stand_in.sent, "test_firmware::test_firmware")["issue"] == {"issueType": "NOT_ISSUE"}
     assert "::notice" not in process.stdout and "::warning" not in process.stdout
+
+
+ONE_FAILURE = """<testsuites><testsuite>
+<testcase classname="test_enrol" name="test_enrol" time="1"/>
+<testcase classname="test_adopt" name="test_adopt" time="2"><failure message="SLURM_ADOPT_FAILED">trace</failure></testcase>
+</testsuite></testsuites>"""
+
+
+def test_a_run_wide_pattern_over_several_failures_attaches_its_log_but_no_defect_type(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a single_pattern annotation in a run with several failures, the log is attached and the test stays To Investigate, since the pattern may not be about it."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"))
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, HARDWARE_RUN, test_history_path=spool)
+
+    # Assert
+    assert (outputs["ai-logs-attached"], outputs["ai-defects-set"]) == ("1", "0")
+    assert "issue" not in finish_of(stand_in.sent, "test_adopt::test_adopt")
+
+
+def test_a_run_wide_pattern_sets_the_defect_type_of_the_only_failure(tmp_path: Path, stand_in: StandIn) -> None:
+    """Given a single_pattern annotation in a run with one failure, the pattern can only be about that test, so its defect type is set."""
+    # Arrange
+    spool = write_spool(tmp_path, spool_event("test_adopt", "test_adopt"))
+
+    # Act
+    _, outputs = run_import(tmp_path, stand_in.url, ONE_FAILURE, test_history_path=spool)
+
+    # Assert
+    assert outputs["ai-defects-set"] == "1"
+    assert finish_of(stand_in.sent, "test_adopt::test_adopt")["issue"]["issueType"] == "si001"

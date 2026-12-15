@@ -739,12 +739,22 @@ def attach_ai_log(server: Server, launch_uuid: str, item: str, annotation: Mappi
     return True
 
 
-def ai_issue(annotations: list[dict[str, str]]) -> dict[str, Any] | None:
-    """Return the defect a failed test is filed under when all its AI annotations agree on a category that names one.
+def ai_issue(annotations: list[dict[str, str]], only_failure: bool) -> dict[str, Any] | None:
+    """Return the defect a failed test is filed under when its AI annotations confidently name one.
 
-    It is marked auto-analysed, so ReportPortal shows it came from analysis and a person can change it.
-    Annotations that disagree, or a category without a defect type, leave the test To Investigate.
+    Confident means every annotation has the same category, the category names a defect type, and each
+    was matched to this test's own failure text (text_match), or the run had this one failure so a
+    run-wide pattern (single_pattern) can only be about it. A run-wide pattern over several failures
+    could cover a real product bug among them, so those tests stay To Investigate with the log attached.
+    The defect is marked auto-analysed, so ReportPortal shows it came from analysis and a person can change it.
+
+    Args:
+        annotations: The test's distinct AI annotations.
+        only_failure: Whether this test is the run's only failure.
     """
+    confident = {"text_match", "single_pattern"} if only_failure else {"text_match"}
+    if any(annotation.get("match_strategy") not in confident for annotation in annotations):
+        return None
     categories = {annotation.get("category", "").strip().lower() for annotation in annotations}
     if len(categories) != 1:
         return None  # two categories disagree on the cause, even when they share a defect type
@@ -752,7 +762,7 @@ def ai_issue(annotations: list[dict[str, str]]) -> dict[str, Any] | None:
     locator = AI_DEFECT_TYPES.get(category)
     if locator is None:
         return None
-    return {"issueType": locator, "autoAnalyzed": True, "comment": f"Set from the AI failure analysis category '{category}'; its log on this test has the reasoning."}
+    return {"issueType": locator, "autoAnalyzed": True, "comment": f"Set from the AI failure analysis category '{category}'."}
 
 
 def replay_result(
@@ -762,6 +772,7 @@ def replay_result(
     result: JunitResult,
     start: datetime,
     annotations: AIAnnotations | None = None,
+    only_failure: bool = False,
 ) -> tuple[datetime, int, bool]:
     """Send one test, with its suite when new and its failure or skip text, and return when it ended.
 
@@ -772,6 +783,7 @@ def replay_result(
         result: The test to send.
         start: When the test started.
         annotations: AI failure annotations by exact (classname, name); a failed test gets each of its own as a log.
+        only_failure: Whether this is the run's only failed test, which lets a run-wide pattern set its defect type.
 
     Returns:
         When the test ended, how many AI annotations were attached to it, and whether its defect type was set from them.
@@ -789,7 +801,7 @@ def replay_result(
     matched = (annotations or {}).get((result.suite, result.name), []) if result.status == "FAILED" else []
     attached = sum(attach_ai_log(server, launch_uuid, item, annotation, end) for annotation in matched)
     finish: dict[str, Any] = {"launchUuid": launch_uuid, "endTime": epoch_millis(end), "status": result.status}
-    issue = ai_issue(matched) if matched else None
+    issue = ai_issue(matched, only_failure) if matched else None
     if result.status == "SKIPPED":
         finish["issue"] = {"issueType": "NOT_ISSUE"}  # a skip is not a defect to investigate
     elif issue is not None:
@@ -885,9 +897,10 @@ def import_results(
     suites: dict[str, str] = {}
     ended: dict[str, datetime] = {}
     ai_logs = ai_defects = 0
+    only_failure = sum(result.status == "FAILED" for result in results) == 1
     try:
         for result in results:
-            cursor, attached_ai, defect_set = replay_result(server, opened.uuid, suites, result, cursor, annotations)
+            cursor, attached_ai, defect_set = replay_result(server, opened.uuid, suites, result, cursor, annotations, only_failure)
             ended[result.suite] = cursor
             ai_logs += attached_ai
             ai_defects += defect_set
@@ -928,7 +941,7 @@ def import_launch() -> None:
     outcome = import_results(server, env["INPUT_LAUNCH_UUID"], results, launch_log, annotations)
     print(
         f"Imported {len(results)} tests. Launch log attached: {str(outcome.launch_log_attached).lower()}."
-        f" AI logs attached: {outcome.ai_logs_attached}. Defect types set from the AI analysis: {outcome.ai_defects_set}."
+        f" AI logs attached: {outcome.ai_logs_attached}. Defect types requested from the AI analysis: {outcome.ai_defects_set}."
     )
     set_outputs(
         {

@@ -63,7 +63,7 @@ Tests are laid out one after another, ending when the step runs, so durations ar
 
 Give the import step a Markdown file in `launch-log-path` and it is posted, rendered as Markdown, as a log on the launch itself, before the launch is finished, so it sits next to the failed tests. The usual file is the failure analysis written by `test-results-report`.
 
-When `test-results-report` runs earlier in the same job, nothing needs wiring: it shares its analysis file and spool as `TEST_RESULTS_REPORT_AI_ANALYSIS_PATH` and `TEST_RESULTS_REPORT_SPOOL_PATH`, and the import uses them when `launch-log-path` and `test-history-path` are empty. Environment variables do not cross jobs, so a ReportPortal job separate from the test job has to carry the files over as an artifact and pass the paths. Passing them explicitly looks like this:
+When `test-results-report` runs earlier in the same job, nothing needs wiring: it shares its analysis file and spool as `TEST_RESULTS_REPORT_AI_ANALYSIS_PATH` and `TEST_RESULTS_REPORT_SPOOL_PATH`, and the import uses them when `launch-log-path` and `test-history-path` are empty. When a job runs `test-results-report` more than once, the last run's files are the ones shared, including empty paths when it had none; pass the paths explicitly to import an earlier report's. A shared path is set only for a file that exists. Environment variables do not cross jobs, so a ReportPortal job separate from the test job has to carry the files over as an artifact and pass the paths. Passing them explicitly looks like this:
 
 ```yaml
 - name: Import the results into ReportPortal
@@ -94,7 +94,7 @@ A missing or unreadable spool, or a line that is not JSON, is a notice and the t
 
 #### Setting the defect type from the AI category
 
-When every annotation of a failed test has a category that names an owner, the test is filed under the matching ReportPortal defect type instead of To Investigate, marked auto-analysed (the AA badge) with a comment naming the category, so a person can see where it came from and change it:
+When the AI analysis is confident about a failed test, it is filed under the ReportPortal defect type its category names instead of To Investigate. Confident means every annotation of the test has the same category, and each was matched to the test's own failure text (`text_match`), or the test is the run's only failure. A run-wide pattern (`single_pattern`) over several failures could hide a real product bug among them, so those tests stay To Investigate with the AI log attached. A filed test is marked auto-analysed (the AA badge) with a comment naming the category, so a person can see where it came from and change it:
 
 | AI category | Defect type |
 | --- | --- |
@@ -102,7 +102,7 @@ When every annotation of a failed test has a category that names an owner, the t
 | `test/false failure` | Automation Bug |
 | `infra/external`, `configuration` | System Issue |
 
-`unknown/mixed`, any other category, or annotations with different categories (even two that map to the same defect type) leave the test To Investigate. `ai-defects-set` counts the tests that were filed this way. The import log line reports the launch log, the AI logs and the defect types it set, so a run can be checked without opening ReportPortal.
+`unknown/mixed`, any other category, or annotations with different categories (even two that map to the same defect type) leave the test To Investigate. `ai-defects-set` counts the tests sent with a defect type; ReportPortal applies the finish asynchronously, so it counts requests. The import log line reports the launch log, the AI logs and the defect types requested, so a run can be checked without opening ReportPortal.
 
 ## Inputs
 

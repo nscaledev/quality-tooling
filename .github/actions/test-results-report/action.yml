@@ -1456,7 +1456,10 @@ runs:
         SPOOL_PATH: ${{ steps.report.outputs.test-history-spool-path }}
       run: |
         # The reportportal action's import reads these when its own path inputs are empty. Written even
-        # when empty, so a later report in the same job never leaves an earlier report's files behind.
+        # when empty, so a later report in the same job never leaves an earlier report's files behind, and
+        # only for a file that exists: the spool path is set even when nothing was written to it.
+        [ -f "$AI_ANALYSIS_PATH" ] || AI_ANALYSIS_PATH=""
+        [ -f "$SPOOL_PATH" ] || SPOOL_PATH=""
         {
           echo "TEST_RESULTS_REPORT_AI_ANALYSIS_PATH=$AI_ANALYSIS_PATH"
           echo "TEST_RESULTS_REPORT_SPOOL_PATH=$SPOOL_PATH"
