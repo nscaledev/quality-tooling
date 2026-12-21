@@ -1,10 +1,8 @@
 name: Test Results Report Action
 
 on:
+  # No path filter: these jobs are required checks, and a skipped required job counts as passed.
   pull_request:
-    paths:
-      - '.github/actions/test-results-report/**'
-      - '.github/workflows/test-results-report.yml'
   push:
     branches:
       - main

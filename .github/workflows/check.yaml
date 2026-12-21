@@ -1,0 +1,34 @@
+name: Check
+
+# The gate every pull request passes. It runs the same scripts/check.sh as the Claude Code
+# Stop hook. No path filter and no condition: a skipped required job counts as passed.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # test-results-report declares the newest Go of all the actions.
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: .github/actions/test-results-report/go.mod
+          cache-dependency-path: .github/actions/*/go.sum
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Run the checks
+        run: bash scripts/check.sh
