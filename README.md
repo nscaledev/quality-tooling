@@ -160,4 +160,4 @@ Turn a Cobertura coverage XML file into a short pull request report: total cover
 2. Add `action.yml` with action definition
 3. Add `README.md` with usage documentation
 4. Update this root README with action description
-5. Commit and push to main branch
+5. Open a pull request; `main` accepts changes only through one
