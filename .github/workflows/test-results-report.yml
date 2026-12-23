@@ -1,7 +1,7 @@
 name: Test Results Report Action
 
 on:
-  # No path filter: these jobs are required checks, and a skipped required job counts as passed.
+  # No path filter: a required check that a filter skips stays pending and blocks the merge.
   pull_request:
   push:
     branches:

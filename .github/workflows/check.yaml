@@ -1,7 +1,8 @@
 name: Check
 
 # The gate every pull request passes. It runs the same scripts/check.sh as the Claude Code
-# Stop hook. No path filter and no condition: a skipped required job counts as passed.
+# Stop hook. No path filter, because a filtered-out required check stays pending and blocks the
+# merge. No condition, because a job skipped by one counts as passed.
 
 on:
   pull_request:
